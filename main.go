@@ -123,6 +123,8 @@ func main() {
 		bucket      = flag.String("bucket", envOr("PICOS3_BUCKET", "picos3"), "bucket name served by this instance (env PICOS3_BUCKET)")
 		accessKey   = flag.String("access-key", envOr("PICOS3_ACCESS_KEY", ""), "S3 access key ID (env PICOS3_ACCESS_KEY)")
 		secretKey   = flag.String("secret-key", envOr("PICOS3_SECRET_KEY", ""), "S3 secret access key (env PICOS3_SECRET_KEY; prefer the env var)")
+		roAccessKey = flag.String("ro-access-key", envOr("PICOS3_RO_ACCESS_KEY", ""), "optional second access key limited to GET/HEAD (env PICOS3_RO_ACCESS_KEY)")
+		roSecretKey = flag.String("ro-secret-key", envOr("PICOS3_RO_SECRET_KEY", ""), "secret for the read-only access key (env PICOS3_RO_SECRET_KEY)")
 		region      = flag.String("region", envOr("PICOS3_REGION", "us-east-1"), "region reported to clients; any region is accepted for signing (env PICOS3_REGION)")
 		appendOnly  = flag.Bool("append-only", envBool("PICOS3_APPEND_ONLY"), "disallow overwriting or deleting existing objects (env PICOS3_APPEND_ONLY)")
 		maxSizeStr  = flag.String("max-size", envOr("PICOS3_MAX_SIZE", "0"), "maximum total store size, e.g. 50GB; 0 = unlimited (env PICOS3_MAX_SIZE)")
@@ -136,6 +138,7 @@ func main() {
 		scrubStr    = flag.String("scrub-interval", envOr("PICOS3_SCRUB_INTERVAL", "0"), "re-verify object checksums on this interval, e.g. 24h; 0 = off (env PICOS3_SCRUB_INTERVAL)")
 		mpTTLStr    = flag.String("multipart-ttl", envOr("PICOS3_MULTIPART_TTL", "7d"), "abort multipart uploads idle longer than this; 0 = never (env PICOS3_MULTIPART_TTL)")
 		stats       = flag.Bool("stats", envBool("PICOS3_STATS"), "serve a public (unauthenticated) stats page at /stats (env PICOS3_STATS)")
+		metricsFlag = flag.Bool("metrics", envBool("PICOS3_METRICS"), "serve public (unauthenticated) Prometheus metrics at /metrics (env PICOS3_METRICS)")
 		logLevel    = flag.String("log-level", envOr("PICOS3_LOG_LEVEL", "info"), "log level: debug, info, warn, error (env PICOS3_LOG_LEVEL)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
@@ -164,6 +167,14 @@ func main() {
 	}
 	if *accessKey == "" || *secretKey == "" {
 		fmt.Fprintln(os.Stderr, "picos3: --access-key and --secret-key (or PICOS3_ACCESS_KEY / PICOS3_SECRET_KEY) are required")
+		os.Exit(2)
+	}
+	if (*roAccessKey == "") != (*roSecretKey == "") {
+		fmt.Fprintln(os.Stderr, "picos3: --ro-access-key and --ro-secret-key must be set together")
+		os.Exit(2)
+	}
+	if *roAccessKey != "" && *roAccessKey == *accessKey {
+		fmt.Fprintln(os.Stderr, "picos3: --ro-access-key must differ from --access-key")
 		os.Exit(2)
 	}
 
@@ -205,12 +216,15 @@ func main() {
 	}
 
 	srv := server.New(server.Config{
-		AccessKey: *accessKey,
-		SecretKey: *secretKey,
-		Bucket:    *bucket,
-		Region:    *region,
-		Stats:     *stats,
-		Version:   version,
+		AccessKey:   *accessKey,
+		SecretKey:   *secretKey,
+		ROAccessKey: *roAccessKey,
+		ROSecretKey: *roSecretKey,
+		Bucket:      *bucket,
+		Region:      *region,
+		Stats:       *stats,
+		Metrics:     *metricsFlag,
+		Version:     version,
 	}, st, log)
 
 	httpSrv := &http.Server{

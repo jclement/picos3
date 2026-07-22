@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Run picos3 at boot on macOS (e.g. a Mac mini serving your tailnet).
+
+    brew install jclement/tap/picos3
+    sudo cp com.jclement.picos3.plist /Library/LaunchDaemons/
+    (edit the credentials below first)
+    sudo launchctl bootstrap system /Library/LaunchDaemons/com.jclement.picos3.plist
+
+  Pairs nicely with the Tailscale app + PICOS3_TAILSCALE_TLS for HTTPS.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.jclement.picos3</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/picos3</string>
+    <string>--data</string>
+    <string>/var/lib/picos3</string>
+    <string>--retain</string>
+    <string>30d</string>
+    <string>--scrub-interval</string>
+    <string>24h</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PICOS3_ACCESS_KEY</key>
+    <string>change-me</string>
+    <key>PICOS3_SECRET_KEY</key>
+    <string>change-me-to-something-long-and-random</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardErrorPath</key>
+  <string>/var/log/picos3.log</string>
+</dict>
+</plist>

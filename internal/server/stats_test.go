@@ -68,6 +68,80 @@ func TestStatsPage(t *testing.T) {
 	}
 }
 
+func TestReadOnlyCredential(t *testing.T) {
+	st, err := store.Open(t.TempDir(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s := New(Config{
+		AccessKey: testAccess, SecretKey: testSecret,
+		ROAccessKey: "ROKEY", ROSecretKey: "rosecret",
+		Bucket: testBucket, Region: "us-east-1",
+	}, st, log)
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	rw := &env{srv: ts, signer: &testSigner{accessKey: testAccess, secretKey: testSecret, region: "us-east-1"}, store: st}
+	ro := &testSigner{accessKey: "ROKEY", secretKey: "rosecret", region: "us-east-1"}
+
+	wantStatus(t, rw.put(t, "doc.txt", []byte("hello"), nil), 200)
+
+	// Read-only key can GET, HEAD, and list.
+	resp := doSigned(t, ts.Client(), ro, "GET", ts.URL+"/"+testBucket+"/doc.txt", nil, nil, "")
+	if body := wantStatus(t, resp, 200); body != "hello" {
+		t.Errorf("body = %q", body)
+	}
+	resp = doSigned(t, ts.Client(), ro, "GET", ts.URL+"/"+testBucket+"?list-type=2", nil, nil, "")
+	wantStatus(t, resp, 200)
+
+	// ...but not PUT, DELETE, or POST.
+	resp = doSigned(t, ts.Client(), ro, "PUT", ts.URL+"/"+testBucket+"/new.txt", []byte("x"), nil, "")
+	body := wantStatus(t, resp, 403)
+	if !strings.Contains(body, "read-only") {
+		t.Errorf("body = %s", body)
+	}
+	resp = doSigned(t, ts.Client(), ro, "DELETE", ts.URL+"/"+testBucket+"/doc.txt", nil, nil, "")
+	wantStatus(t, resp, 403)
+	if _, err := st.Stat("doc.txt"); err != nil {
+		t.Error("object deleted by read-only credential")
+	}
+
+	// Wrong secret on the RO key still fails signature verification.
+	bad := &testSigner{accessKey: "ROKEY", secretKey: "wrong", region: "us-east-1"}
+	resp = doSigned(t, ts.Client(), bad, "GET", ts.URL+"/"+testBucket+"/doc.txt", nil, nil, "")
+	wantStatus(t, resp, 403)
+}
+
+func TestMetricsEndpoint(t *testing.T) {
+	st, err := store.Open(t.TempDir(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s := New(Config{AccessKey: testAccess, SecretKey: testSecret, Bucket: testBucket, Region: "us-east-1", Metrics: true}, st, log)
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	e := &env{srv: ts, signer: &testSigner{accessKey: testAccess, secretKey: testSecret, region: "us-east-1"}, store: st}
+
+	wantStatus(t, e.put(t, "m.bin", []byte("metrics!"), nil), 200)
+
+	resp, err := ts.Client().Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := wantStatus(t, resp, 200)
+	for _, want := range []string{
+		`picos3_requests_total{method="PUT"} 1`,
+		`picos3_store_bytes{state="live"} 8`,
+		"picos3_store_objects 1",
+		"# TYPE picos3_responses_total counter",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics missing %q", want)
+		}
+	}
+}
+
 func TestStatsCountsAuthFailures(t *testing.T) {
 	st, err := store.Open(t.TempDir(), store.Options{})
 	if err != nil {

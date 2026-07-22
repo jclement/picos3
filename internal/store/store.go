@@ -280,6 +280,9 @@ func (s *Store) commit(key, contentType, etag, md5hex, tmpPath string, n int64) 
 		os.Remove(mp)
 		return nil, mapPathErr(err)
 	}
+	// fsync the parent directory so the rename itself survives power loss,
+	// not just the file contents (best effort — not supported everywhere).
+	syncDir(filepath.Dir(dst))
 	s.size += n - oldSize
 	if !exists || preserve {
 		// brand-new key, or the old version moved to trash (which already
@@ -292,6 +295,14 @@ func (s *Store) commit(key, contentType, etag, md5hex, tmpPath string, n int64) 
 		return nil, err
 	}
 	return &Meta{Key: key, Size: n, ETag: etag, ContentType: contentType, ModTime: info.ModTime()}, nil
+}
+
+// syncDir fsyncs a directory so a just-completed rename in it is durable.
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		d.Sync() // ignore errors: unsupported on some platforms/filesystems
+		d.Close()
+	}
 }
 
 // mapPathErr converts "a component of the path is a file" errors into

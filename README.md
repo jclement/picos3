@@ -47,6 +47,7 @@ Every flag has a matching `PICOS3_*` environment variable; flags win.
 |---|---|---|---|
 | `--access-key` | `PICOS3_ACCESS_KEY` | *(required)* | S3 access key ID |
 | `--secret-key` | `PICOS3_SECRET_KEY` | *(required)* | S3 secret key (prefer the env var) |
+| `--ro-access-key` / `--ro-secret-key` | `PICOS3_RO_ACCESS_KEY` / `_RO_SECRET_KEY` | | Optional second credential limited to GET/HEAD — hand it to browse/restore tools |
 | `--listen` | `PICOS3_LISTEN` | `:9000` | Listen address |
 | `--data` | `PICOS3_DATA` | `./data` | Storage directory |
 | `--bucket` | `PICOS3_BUCKET` | `picos3` | The one bucket this instance serves |
@@ -56,6 +57,7 @@ Every flag has a matching `PICOS3_*` environment variable; flags win.
 | `--scrub-interval` | `PICOS3_SCRUB_INTERVAL` | `0` (off) | Periodically re-read every object and verify its checksum, e.g. `24h` |
 | `--multipart-ttl` | `PICOS3_MULTIPART_TTL` | `7d` | Auto-abort multipart uploads idle this long (`0` = never) |
 | `--stats` | `PICOS3_STATS` | off | Serve a public (unauthenticated) stats page at `/stats` |
+| `--metrics` | `PICOS3_METRICS` | off | Serve public Prometheus metrics at `/metrics` |
 | `--acme-host` | `PICOS3_ACME_HOST` | | Public hostname: fetch/renew Let's Encrypt certs automatically, listen on :443 (+ :80 for challenges) |
 | `--acme-email` | `PICOS3_ACME_EMAIL` | | Contact email for Let's Encrypt |
 | `--tailscale-tls` | `PICOS3_TAILSCALE_TLS` | off | Serve HTTPS with this node's `ts.net` cert, fetched from the local tailscaled (Caddy-style) |
@@ -114,6 +116,10 @@ is pre-computed: cheap counters are maintained incrementally, the page
 renders at most every 10 s, and the one tree-walk (the histogram) is cached
 for 5 minutes, so hammering the page can't make the server do expensive work.
 
+`--metrics` additionally serves the same counters in Prometheus text format
+at `/metrics` (requests by method, status classes, auth failures, bytes
+in/out, store/trash gauges, scrub results) — all O(1) reads, no walks.
+
 ## Deploying on a tailnet (Tailscale + TLS)
 
 picos3 can fetch TLS certificates directly from a local `tailscaled`, the
@@ -147,6 +153,19 @@ history in `trash/` is filesystem-level, not exposed through the API), no
 ACL/policy enforcement (one key, full access), no website hosting or
 notifications. Keys map to file paths, so `a` and `a/b` can't both exist,
 and keys ending in `/` (zero-byte "folder markers") are rejected.
+
+## Service examples
+
+- [examples/tailscale/](examples/tailscale/) — Docker Compose with a
+  Tailscale sidecar (tailnet-only, real TLS)
+- [examples/systemd/](examples/systemd/) — hardened systemd unit +
+  environment file for bare-metal Linux
+- [examples/launchd/](examples/launchd/) — LaunchDaemon plist for a Mac
+  mini in a closet
+
+One platform note: on Windows, object keys containing characters NTFS
+forbids in file names (`:`, `"`, `<`, `>`, `|`, `?`, `*`) can't be stored,
+since keys map directly to file paths.
 
 ## Storage layout
 

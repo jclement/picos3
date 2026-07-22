@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"html/template"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -327,6 +328,60 @@ func (s *Server) buildStatsPage() ([]byte, error) {
 		return nil, err
 	}
 	return []byte(buf.String()), nil
+}
+
+// handleMetrics serves the counters in Prometheus text exposition format.
+// Everything here is O(1) reads of in-memory values — no tree walks.
+func (s *Server) handleMetrics(w http.ResponseWriter) {
+	st := s.store.Stats()
+	var b strings.Builder
+	emit := func(name, help, typ string, lines ...string) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, typ)
+		for _, l := range lines {
+			b.WriteString(l)
+			b.WriteByte('\n')
+		}
+	}
+	var methodLines []string
+	for i, m := range methodNames {
+		methodLines = append(methodLines, fmt.Sprintf(`picos3_requests_total{method=%q} %d`, m, s.metrics.byMethod[i].Load()))
+	}
+	methodLines = append(methodLines, fmt.Sprintf(`picos3_requests_total{method="other"} %d`, s.metrics.other.Load()))
+	emit("picos3_requests_total", "Requests served since start, by method.", "counter", methodLines...)
+	emit("picos3_responses_total", "Responses by status class.", "counter",
+		fmt.Sprintf(`picos3_responses_total{class="2xx"} %d`, s.metrics.status2xx.Load()),
+		fmt.Sprintf(`picos3_responses_total{class="3xx"} %d`, s.metrics.status3xx.Load()),
+		fmt.Sprintf(`picos3_responses_total{class="4xx"} %d`, s.metrics.status4xx.Load()),
+		fmt.Sprintf(`picos3_responses_total{class="5xx"} %d`, s.metrics.status5xx.Load()))
+	emit("picos3_auth_failures_total", "Requests rejected at authentication.", "counter",
+		fmt.Sprintf("picos3_auth_failures_total %d", s.metrics.authFail.Load()))
+	emit("picos3_bytes_received_total", "Request body bytes received.", "counter",
+		fmt.Sprintf("picos3_bytes_received_total %d", s.metrics.bytesIn.Load()))
+	emit("picos3_bytes_sent_total", "Response body bytes sent.", "counter",
+		fmt.Sprintf("picos3_bytes_sent_total %d", s.metrics.bytesOut.Load()))
+	emit("picos3_store_bytes", "Bytes held by the store.", "gauge",
+		fmt.Sprintf(`picos3_store_bytes{state="live"} %d`, st.LiveBytes),
+		fmt.Sprintf(`picos3_store_bytes{state="trash"} %d`, st.TrashBytes))
+	emit("picos3_store_objects", "Live objects in the store.", "gauge",
+		fmt.Sprintf("picos3_store_objects %d", st.LiveObjects))
+	emit("picos3_store_trash_versions", "Soft-deleted versions awaiting purge.", "gauge",
+		fmt.Sprintf("picos3_store_trash_versions %d", st.TrashVersions))
+	emit("picos3_store_max_bytes", "Configured size cap (0 = unlimited).", "gauge",
+		fmt.Sprintf("picos3_store_max_bytes %d", st.MaxSize))
+	emit("picos3_multipart_uploads", "Multipart uploads in progress.", "gauge",
+		fmt.Sprintf("picos3_multipart_uploads %d", s.store.UploadsInProgress()))
+	if st.LastScrub != nil {
+		emit("picos3_scrub_objects", "Objects checked by the last scrub.", "gauge",
+			fmt.Sprintf("picos3_scrub_objects %d", st.LastScrub.Objects))
+		emit("picos3_scrub_corrupt", "Corrupt objects found by the last scrub.", "gauge",
+			fmt.Sprintf("picos3_scrub_corrupt %d", len(st.LastScrub.Corrupt)))
+		emit("picos3_scrub_timestamp_seconds", "Unix time of the last completed scrub.", "gauge",
+			fmt.Sprintf("picos3_scrub_timestamp_seconds %d", st.LastScrubTime.Unix()))
+	}
+	emit("picos3_start_time_seconds", "Unix time the process started.", "gauge",
+		fmt.Sprintf("picos3_start_time_seconds %d", s.start.Unix()))
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	io.WriteString(w, b.String())
 }
 
 var statsTemplate = template.Must(template.New("stats").Parse(`<!doctype html>

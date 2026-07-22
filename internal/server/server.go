@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jclement/picos3/internal/store"
@@ -23,12 +24,15 @@ const maxXMLBody = 1 << 20 // request bodies for ?delete / CompleteMultipartUplo
 
 // Config holds the server's identity and credentials.
 type Config struct {
-	AccessKey string
-	SecretKey string
-	Bucket    string
-	Region    string // reported by GetBucketLocation; any region is accepted for signing
-	Stats     bool   // serve the public /stats page
-	Version   string
+	AccessKey   string
+	SecretKey   string
+	ROAccessKey string // optional second credential limited to GET/HEAD
+	ROSecretKey string
+	Bucket      string
+	Region      string // reported by GetBucketLocation; any region is accepted for signing
+	Stats       bool   // serve the public /stats page
+	Metrics     bool   // serve the public /metrics endpoint (Prometheus text format)
+	Version     string
 }
 
 // Server is the S3 API front end.
@@ -98,6 +102,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		case r.URL.Path == "/stats" && s.cfg.Stats && s.cfg.Bucket != "stats" && r.Method == http.MethodGet:
 			s.handleStats(w, r)
 			return
+		case r.URL.Path == "/metrics" && s.cfg.Metrics && s.cfg.Bucket != "metrics" && r.Method == http.MethodGet:
+			s.handleMetrics(w)
+			return
 		}
 	}
 
@@ -105,6 +112,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	if apiErr != nil {
 		s.metrics.authFail.Add(1)
 		s.writeError(w, r, apiErr)
+		return
+	}
+	if auth.readOnly && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		s.writeError(w, r, errAccessDenied("this credential is read-only"))
 		return
 	}
 
@@ -194,6 +205,10 @@ func mapErr(err error) *apiError {
 		return errSignatureMismatch()
 	case errors.As(err, &bce):
 		return &apiError{Code: "BadDigest", Status: http.StatusBadRequest, Message: err.Error()}
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		// A full disk is not retryable the way a 500 is.
+		return &apiError{Code: "InsufficientStorage", Status: http.StatusInsufficientStorage,
+			Message: "The storage volume is full."}
 	default:
 		return &apiError{Code: "InternalError", Status: http.StatusInternalServerError, Message: err.Error()}
 	}

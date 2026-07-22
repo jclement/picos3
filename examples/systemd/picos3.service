@@ -1,0 +1,36 @@
+# /etc/systemd/system/picos3.service
+#
+#   sudo install -m 600 picos3.env /etc/picos3.env   # credentials
+#   sudo systemctl enable --now picos3
+#
+# Data lives in /var/lib/picos3 (created and owned automatically via
+# DynamicUser + StateDirectory).
+
+[Unit]
+Description=picos3 tiny S3-compatible object store
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/picos3 --data /var/lib/picos3 --retain 30d --scrub-interval 24h
+EnvironmentFile=/etc/picos3.env
+DynamicUser=yes
+StateDirectory=picos3
+Restart=on-failure
+
+# Hardening: picos3 needs nothing but its state directory and the network.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+# Uncomment to allow binding :443 directly (for --acme-host / --tailscale-tls):
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+# CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
