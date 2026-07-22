@@ -104,7 +104,7 @@ func (s *Store) PutPart(id string, number int, r io.Reader) (string, error) {
 		os.Remove(tmp.Name())
 	}()
 	h := md5.New()
-	qw := &quotaWriter{s: s, base: s.Used()} // rough guard so parts can't blow the disk
+	qw := &quotaWriter{s: s, base: s.Used() + s.TrashUsed()} // rough guard so parts can't blow the disk
 	if _, err := io.Copy(io.MultiWriter(tmp, h, qw), r); err != nil {
 		return "", err
 	}
@@ -214,8 +214,9 @@ func (s *Store) CompleteMultipart(id string, req []CompletePart) (*Meta, error) 
 		os.Remove(tmp.Name())
 	}()
 
-	etagHash := md5.New()
-	qw := &quotaWriter{s: s, base: s.Used()}
+	etagHash := md5.New() // md5-of-part-md5s: the S3 multipart ETag
+	fullHash := md5.New() // md5 of the whole object, kept for scrub
+	qw := &quotaWriter{s: s, base: s.Used() + s.TrashUsed()}
 	var total int64
 	prev := 0
 	for _, cp := range req {
@@ -240,7 +241,7 @@ func (s *Store) CompleteMultipart(id string, req []CompletePart) (*Meta, error) 
 		if err != nil {
 			return nil, ErrInvalidPart
 		}
-		n, err := io.Copy(io.MultiWriter(tmp, qw), f)
+		n, err := io.Copy(io.MultiWriter(tmp, fullHash, qw), f)
 		f.Close()
 		if err != nil {
 			return nil, err
@@ -251,7 +252,7 @@ func (s *Store) CompleteMultipart(id string, req []CompletePart) (*Meta, error) 
 		return nil, err
 	}
 	etag := hex.EncodeToString(etagHash.Sum(nil)) + "-" + strconv.Itoa(len(req))
-	meta, err := s.commit(info.Key, info.ContentType, etag, tmp.Name(), total)
+	meta, err := s.commit(info.Key, info.ContentType, etag, hex.EncodeToString(fullHash.Sum(nil)), tmp.Name(), total)
 	if err != nil {
 		return nil, err
 	}

@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,53 +44,81 @@ type Meta struct {
 type sidecar struct {
 	ContentType string `json:"contentType"`
 	ETag        string `json:"etag"`
+	// MD5 of the full object; equals ETag for single PUTs but is also kept
+	// for multipart objects (whose ETag is md5-of-md5s) so scrub can verify.
+	MD5 string `json:"md5,omitempty"`
+}
+
+// Options configures a Store.
+type Options struct {
+	AppendOnly bool
+	MaxSize    int64         // total bytes including trash; 0 = unlimited
+	Retain     time.Duration // soft-delete window; 0 = hard deletes
 }
 
 // Store is a single-bucket object store rooted at a directory.
 type Store struct {
 	root       string
 	appendOnly bool
-	maxSize    int64 // 0 = unlimited
+	maxSize    int64
+	retain     time.Duration
 
-	mu   sync.Mutex
-	size int64 // committed object bytes
+	mu        sync.Mutex
+	size      int64 // committed object bytes
+	trashSize int64 // soft-deleted bytes awaiting purge
 }
 
 // Open initializes the directory layout and computes current usage.
-func Open(root string, appendOnly bool, maxSize int64) (*Store, error) {
-	s := &Store{root: root, appendOnly: appendOnly, maxSize: maxSize}
-	for _, d := range []string{s.dataRoot(), s.metaRoot(), s.tmpRoot()} {
+func Open(root string, opts Options) (*Store, error) {
+	s := &Store{root: root, appendOnly: opts.AppendOnly, maxSize: opts.MaxSize, retain: opts.Retain}
+	for _, d := range []string{s.dataRoot(), s.metaRoot(), s.tmpRoot(), s.trashRoot()} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
 		}
 	}
-	err := filepath.WalkDir(s.dataRoot(), func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		s.size += info.Size()
-		return nil
-	})
-	if err != nil {
+	sum := func(dir string, total *int64) error {
+		return filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			*total += info.Size()
+			return nil
+		})
+	}
+	if err := sum(s.dataRoot(), &s.size); err != nil {
+		return nil, err
+	}
+	if err := sum(s.trashRoot(), &s.trashSize); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Store) dataRoot() string { return filepath.Join(s.root, "data") }
-func (s *Store) metaRoot() string { return filepath.Join(s.root, "meta") }
-func (s *Store) tmpRoot() string  { return filepath.Join(s.root, "tmp") }
+func (s *Store) dataRoot() string  { return filepath.Join(s.root, "data") }
+func (s *Store) metaRoot() string  { return filepath.Join(s.root, "meta") }
+func (s *Store) tmpRoot() string   { return filepath.Join(s.root, "tmp") }
+func (s *Store) trashRoot() string { return filepath.Join(s.root, "trash") }
 
-// Used returns committed bytes.
+// Used returns committed bytes (excluding trash).
 func (s *Store) Used() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.size
 }
+
+// TrashUsed returns bytes held by soft-deleted objects.
+func (s *Store) TrashUsed() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.trashSize
+}
+
+// totalUsedLocked is the quota-relevant footprint. Callers hold s.mu.
+func (s *Store) totalUsedLocked() int64 { return s.size + s.trashSize }
 
 // MaxSize returns the configured limit (0 = unlimited).
 func (s *Store) MaxSize() int64 { return s.maxSize }
@@ -170,7 +199,7 @@ func (s *Store) Put(key, contentType string, r io.Reader, expectedMD5 []byte) (*
 	}()
 
 	h := md5.New()
-	qw := &quotaWriter{s: s, base: s.Used() - oldSize}
+	qw := &quotaWriter{s: s, base: s.Used() + s.TrashUsed() - oldSize}
 	n, err := io.Copy(io.MultiWriter(tmp, h, qw), r)
 	if err != nil {
 		return nil, err
@@ -182,16 +211,19 @@ func (s *Store) Put(key, contentType string, r io.Reader, expectedMD5 []byte) (*
 	if err := tmp.Sync(); err != nil {
 		return nil, err
 	}
-	return s.commit(key, contentType, hex.EncodeToString(sum), tmp.Name(), n)
+	etag := hex.EncodeToString(sum)
+	return s.commit(key, contentType, etag, etag, tmp.Name(), n)
 }
 
 // commit atomically moves a fully-written temp file into place, enforcing
-// append-only and quota under the store lock.
-func (s *Store) commit(key, contentType, etag, tmpPath string, n int64) (*Meta, error) {
+// append-only and quota under the store lock. When a retention window is
+// configured, the previous version of an overwritten object moves to trash.
+func (s *Store) commit(key, contentType, etag, md5hex, tmpPath string, n int64) (*Meta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var oldSize int64
+	exists := false
 	if info, err := os.Stat(s.objPath(key)); err == nil {
 		if info.IsDir() {
 			return nil, ErrConflict
@@ -199,10 +231,18 @@ func (s *Store) commit(key, contentType, etag, tmpPath string, n int64) (*Meta, 
 		if s.appendOnly {
 			return nil, ErrAppendOnly
 		}
+		exists = true
 		oldSize = info.Size()
 	}
-	if s.maxSize > 0 && s.size-oldSize+n > s.maxSize {
-		return nil, ErrQuota
+	preserve := exists && s.retain > 0
+	if s.maxSize > 0 {
+		after := s.totalUsedLocked() + n
+		if !preserve {
+			after -= oldSize
+		}
+		if after > s.maxSize {
+			return nil, ErrQuota
+		}
 	}
 
 	dst := s.objPath(key)
@@ -213,7 +253,13 @@ func (s *Store) commit(key, contentType, etag, tmpPath string, n int64) (*Meta, 
 	if err := os.MkdirAll(filepath.Dir(mp), 0o755); err != nil {
 		return nil, mapPathErr(err)
 	}
-	mb, _ := json.Marshal(sidecar{ContentType: contentType, ETag: etag})
+	if preserve {
+		if err := s.moveToTrashLocked(key, oldSize); err != nil {
+			return nil, err
+		}
+		oldSize = 0
+	}
+	mb, _ := json.Marshal(sidecar{ContentType: contentType, ETag: etag, MD5: md5hex})
 	if err := os.WriteFile(mp, mb, 0o644); err != nil {
 		return nil, err
 	}
@@ -277,6 +323,8 @@ func (s *Store) Open(key string) (*Meta, io.ReadSeekCloser, error) {
 }
 
 // Delete removes key. Deleting a missing key is not an error (matches S3).
+// With a retention window configured this is a soft delete: the object moves
+// to the trash tree and is purged after the window expires.
 func (s *Store) Delete(key string) error {
 	if err := ValidateKey(key); err != nil {
 		return err
@@ -290,13 +338,39 @@ func (s *Store) Delete(key string) error {
 	if err != nil || info.IsDir() {
 		return nil
 	}
-	if err := os.Remove(s.objPath(key)); err != nil {
-		return err
+	if s.retain > 0 {
+		if err := s.moveToTrashLocked(key, info.Size()); err != nil {
+			return err
+		}
+	} else {
+		if err := os.Remove(s.objPath(key)); err != nil {
+			return err
+		}
+		s.size -= info.Size()
+		os.Remove(s.metaPath(key))
 	}
-	s.size -= info.Size()
-	os.Remove(s.metaPath(key))
 	s.pruneEmptyDirs(filepath.Dir(s.objPath(key)), s.dataRoot())
 	s.pruneEmptyDirs(filepath.Dir(s.metaPath(key)), s.metaRoot())
+	return nil
+}
+
+// moveToTrashLocked relocates key's current data and sidecar into the trash
+// tree as trash/<key>/<unixnano>.data|.meta. The timestamp in the filename
+// (not the file's mtime, which rename preserves) drives purge age. Callers
+// hold s.mu.
+func (s *Store) moveToTrashLocked(key string, size int64) error {
+	dir := filepath.Join(s.trashRoot(), filepath.FromSlash(key))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return mapPathErr(err)
+	}
+	base := strconv.FormatInt(time.Now().UnixNano(), 10)
+	if err := os.Rename(s.objPath(key), filepath.Join(dir, base+".data")); err != nil {
+		return err
+	}
+	// Best-effort for the sidecar; the data file is what matters.
+	os.Rename(s.metaPath(key), filepath.Join(dir, base+".meta"))
+	s.size -= size
+	s.trashSize += size
 	return nil
 }
 

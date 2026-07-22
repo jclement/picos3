@@ -11,10 +11,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/jclement/picos3/internal/server"
 	"github.com/jclement/picos3/internal/store"
@@ -63,6 +66,23 @@ func parseSize(s string) (int64, error) {
 	return n, nil
 }
 
+// parseDuration is time.ParseDuration plus a whole-unit "d" (days) suffix,
+// so retention windows read naturally: "30d", "12h", "0".
+func parseDuration(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "0" {
+		return 0, nil
+	}
+	if num, ok := strings.CutSuffix(s, "d"); ok && !strings.ContainsAny(num, "hms") {
+		f, err := strconv.ParseFloat(num, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
+		return time.Duration(f * float64(24*time.Hour)), nil
+	}
+	return time.ParseDuration(s)
+}
+
 func main() {
 	var (
 		listen      = flag.String("listen", envOr("PICOS3_LISTEN", ":9000"), "listen address (env PICOS3_LISTEN)")
@@ -75,6 +95,11 @@ func main() {
 		maxSizeStr  = flag.String("max-size", envOr("PICOS3_MAX_SIZE", "0"), "maximum total store size, e.g. 50GB; 0 = unlimited (env PICOS3_MAX_SIZE)")
 		tlsCert     = flag.String("tls-cert", envOr("PICOS3_TLS_CERT", ""), "TLS certificate file; serves HTTPS when set with -tls-key (env PICOS3_TLS_CERT)")
 		tlsKey      = flag.String("tls-key", envOr("PICOS3_TLS_KEY", ""), "TLS private key file (env PICOS3_TLS_KEY)")
+		acmeHost    = flag.String("acme-host", envOr("PICOS3_ACME_HOST", ""), "public hostname for automatic Let's Encrypt certificates; implies listening on :443 with an :80 challenge listener (env PICOS3_ACME_HOST)")
+		acmeEmail   = flag.String("acme-email", envOr("PICOS3_ACME_EMAIL", ""), "contact email for Let's Encrypt registration (env PICOS3_ACME_EMAIL)")
+		retainStr   = flag.String("retain", envOr("PICOS3_RETAIN", "0"), "soft-delete retention window, e.g. 30d or 72h; deletes/overwrites keep the old version in trash/ for this long. 0 = hard deletes (env PICOS3_RETAIN)")
+		scrubStr    = flag.String("scrub-interval", envOr("PICOS3_SCRUB_INTERVAL", "0"), "re-verify object checksums on this interval, e.g. 24h; 0 = off (env PICOS3_SCRUB_INTERVAL)")
+		mpTTLStr    = flag.String("multipart-ttl", envOr("PICOS3_MULTIPART_TTL", "7d"), "abort multipart uploads idle longer than this; 0 = never (env PICOS3_MULTIPART_TTL)")
 		logLevel    = flag.String("log-level", envOr("PICOS3_LOG_LEVEL", "info"), "log level: debug, info, warn, error (env PICOS3_LOG_LEVEL)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
@@ -100,8 +125,27 @@ func main() {
 		fmt.Fprintln(os.Stderr, "picos3:", err)
 		os.Exit(2)
 	}
+	retain, err := parseDuration(*retainStr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "picos3: -retain:", err)
+		os.Exit(2)
+	}
+	scrubInterval, err := parseDuration(*scrubStr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "picos3: -scrub-interval:", err)
+		os.Exit(2)
+	}
+	mpTTL, err := parseDuration(*mpTTLStr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "picos3: -multipart-ttl:", err)
+		os.Exit(2)
+	}
 
-	st, err := store.Open(*dataDir, *appendOnly, maxSize)
+	st, err := store.Open(*dataDir, store.Options{
+		AppendOnly: *appendOnly,
+		MaxSize:    maxSize,
+		Retain:     retain,
+	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "picos3: opening store:", err)
 		os.Exit(1)
@@ -131,14 +175,71 @@ func main() {
 		httpSrv.Shutdown(ctx)
 	}()
 
+	// Hourly housekeeping: expired trash and abandoned multipart uploads.
+	go func() {
+		for {
+			if n, err := st.PurgeExpiredTrash(); err != nil {
+				log.Warn("trash purge failed", "err", err)
+			} else if n > 0 {
+				log.Info("purged expired trash", "versions", n)
+			}
+			if n, err := st.CleanupUploads(mpTTL); err != nil {
+				log.Warn("multipart cleanup failed", "err", err)
+			} else if n > 0 {
+				log.Info("aborted stale multipart uploads", "count", n)
+			}
+			time.Sleep(time.Hour)
+		}
+	}()
+
+	if scrubInterval > 0 {
+		go func() {
+			for {
+				time.Sleep(scrubInterval)
+				res, err := st.Scrub()
+				if err != nil {
+					log.Error("scrub failed", "err", err)
+					continue
+				}
+				if len(res.Corrupt) > 0 {
+					for _, k := range res.Corrupt {
+						log.Error("scrub: object corrupt", "key", k)
+					}
+				}
+				log.Info("scrub complete", "objects", res.Objects, "skipped", res.Skipped, "corrupt", len(res.Corrupt))
+			}
+		}()
+	}
+
 	log.Info("picos3 starting",
 		"version", version, "listen", *listen, "data", *dataDir, "bucket", *bucket,
-		"appendOnly", *appendOnly, "maxSize", maxSize, "used", st.Used(),
-		"tls", *tlsCert != "")
+		"appendOnly", *appendOnly, "maxSize", maxSize, "used", st.Used(), "trash", st.TrashUsed(),
+		"retain", retain.String(), "tls", *tlsCert != "" || *acmeHost != "")
 
-	if *tlsCert != "" || *tlsKey != "" {
+	switch {
+	case *acmeHost != "":
+		m := &autocert.Manager{
+			Prompt: autocert.AcceptTOS,
+			// Allow both the bare host and virtual-host-style bucket.host.
+			HostPolicy: autocert.HostWhitelist(*acmeHost, *bucket+"."+*acmeHost),
+			Cache:      autocert.DirCache(filepath.Join(*dataDir, "acme")),
+			Email:      *acmeEmail,
+		}
+		if *listen == ":9000" { // untouched default: ACME implies the standard TLS port
+			httpSrv.Addr = ":443"
+		}
+		httpSrv.TLSConfig = m.TLSConfig()
+		go func() {
+			// HTTP-01 challenges plus a redirect for anything else on :80.
+			if err := http.ListenAndServe(":80", m.HTTPHandler(nil)); err != nil {
+				log.Warn("acme http listener failed (tls-alpn-01 on :443 still works)", "err", err)
+			}
+		}()
+		log.Info("automatic TLS enabled", "host", *acmeHost, "listen", httpSrv.Addr)
+		err = httpSrv.ListenAndServeTLS("", "")
+	case *tlsCert != "" || *tlsKey != "":
 		err = httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
-	} else {
+	default:
 		err = httpSrv.ListenAndServe()
 	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {

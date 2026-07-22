@@ -34,7 +34,7 @@ type env struct {
 
 func newEnv(t *testing.T, appendOnly bool, maxSize int64) *env {
 	t.Helper()
-	st, err := store.Open(t.TempDir(), appendOnly, maxSize)
+	st, err := store.Open(t.TempDir(), store.Options{AppendOnly: appendOnly, MaxSize: maxSize})
 	if err != nil {
 		t.Fatal(err)
 	}
