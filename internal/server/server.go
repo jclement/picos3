@@ -27,14 +27,18 @@ type Config struct {
 	SecretKey string
 	Bucket    string
 	Region    string // reported by GetBucketLocation; any region is accepted for signing
+	Stats     bool   // serve the public /stats page
+	Version   string
 }
 
 // Server is the S3 API front end.
 type Server struct {
-	cfg   Config
-	store *store.Store
-	log   *slog.Logger
-	start time.Time
+	cfg        Config
+	store      *store.Store
+	log        *slog.Logger
+	start      time.Time
+	metrics    metrics
+	statsCache statsCache
 }
 
 // New creates a Server.
@@ -42,17 +46,27 @@ func New(cfg Config, st *store.Store, log *slog.Logger) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
+	if cfg.Version == "" {
+		cfg.Version = "dev"
+	}
 	return &Server{cfg: cfg, store: st, log: log, start: time.Now()}
 }
 
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	bytes  int64
 }
 
 func (sr *statusRecorder) WriteHeader(code int) {
 	sr.status = code
 	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Write(p []byte) (int, error) {
+	n, err := sr.ResponseWriter.Write(p)
+	sr.bytes += int64(n)
+	return n, err
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -63,6 +77,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sr := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	startedAt := time.Now()
 	s.route(sr, r)
+	s.metrics.record(r.Method, sr.status, r.ContentLength, sr.bytes)
 	s.log.Info("request",
 		"method", r.Method, "path", r.URL.Path, "query", r.URL.RawQuery,
 		"status", sr.status, "dur", time.Since(startedAt).Round(time.Microsecond).String(),
@@ -72,15 +87,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	bucket, key := s.splitPath(r)
 
-	// Unauthenticated liveness probe (unless the bucket is literally named healthz).
-	if r.URL.Path == "/healthz" && s.cfg.Bucket != "healthz" {
-		w.Header().Set("Content-Type", "text/plain")
-		io.WriteString(w, "ok\n")
-		return
+	// Unauthenticated pages, path-style addressing only (a virtual-host
+	// request means the path is an object key, which must win).
+	if !s.isVirtualHost(r) {
+		switch {
+		case r.URL.Path == "/healthz" && s.cfg.Bucket != "healthz":
+			w.Header().Set("Content-Type", "text/plain")
+			io.WriteString(w, "ok\n")
+			return
+		case r.URL.Path == "/stats" && s.cfg.Stats && s.cfg.Bucket != "stats" && r.Method == http.MethodGet:
+			s.handleStats(w, r)
+			return
+		}
 	}
 
 	auth, apiErr := s.verifyRequest(r)
 	if apiErr != nil {
+		s.metrics.authFail.Add(1)
 		s.writeError(w, r, apiErr)
 		return
 	}
@@ -101,14 +124,19 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// splitPath resolves bucket and key for both path-style and
-// virtual-host-style ("<bucket>.host") addressing.
-func (s *Server) splitPath(r *http.Request) (bucket, key string) {
+// isVirtualHost reports whether the request uses "<bucket>.host" addressing.
+func (s *Server) isVirtualHost(r *http.Request) bool {
 	host := r.Host
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	if strings.HasPrefix(host, s.cfg.Bucket+".") {
+	return strings.HasPrefix(host, s.cfg.Bucket+".")
+}
+
+// splitPath resolves bucket and key for both path-style and
+// virtual-host-style ("<bucket>.host") addressing.
+func (s *Server) splitPath(r *http.Request) (bucket, key string) {
+	if s.isVirtualHost(r) {
 		return s.cfg.Bucket, strings.TrimPrefix(r.URL.Path, "/")
 	}
 	p := strings.TrimPrefix(r.URL.Path, "/")

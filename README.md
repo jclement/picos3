@@ -55,6 +55,7 @@ Every flag has a matching `PICOS3_*` environment variable; flags win.
 | `-retain` | `PICOS3_RETAIN` | `0` (off) | Soft-delete window, e.g. `30d`: deletes/overwrites keep the old version in `trash/` for this long |
 | `-scrub-interval` | `PICOS3_SCRUB_INTERVAL` | `0` (off) | Periodically re-read every object and verify its checksum, e.g. `24h` |
 | `-multipart-ttl` | `PICOS3_MULTIPART_TTL` | `7d` | Auto-abort multipart uploads idle this long (`0` = never) |
+| `-stats` | `PICOS3_STATS` | off | Serve a public (unauthenticated) stats page at `/stats` |
 | `-acme-host` | `PICOS3_ACME_HOST` | | Public hostname: fetch/renew Let's Encrypt certs automatically, listen on :443 (+ :80 for challenges) |
 | `-acme-email` | `PICOS3_ACME_EMAIL` | | Contact email for Let's Encrypt |
 | `-region` | `PICOS3_REGION` | `us-east-1` | Region reported to clients (any region signs OK) |
@@ -98,6 +99,26 @@ bit-rot detection for long-lived archives.
 - `GET /healthz` liveness endpoint (no auth).
 - Graceful shutdown, request logging, TLS (own certs or automatic Let's
   Encrypt via `-acme-host`).
+
+## Stats page
+
+`-stats` serves a self-contained status page at `/stats` — inline CSS + SVG,
+no scripts, no external requests, light/dark aware. It shows volumes, object
+counts, trash held under retention, a capacity meter, an object-size
+histogram, request counters (including auth failures), and the last scrub
+result — sizes and counts only, never keys or contents. Everything it shows
+is pre-computed: cheap counters are maintained incrementally, the page
+renders at most every 10 s, and the one tree-walk (the histogram) is cached
+for 5 minutes, so hammering the page can't make the server do expensive work.
+
+## Deploying on a tailnet (Tailscale + TLS)
+
+[examples/tailscale/](examples/tailscale/) has a Docker Compose file that
+pairs picos3 with a Tailscale sidecar: the store joins your tailnet as
+`picos3.<tailnet>.ts.net` with `tailscale serve` terminating HTTPS using a
+real Let's Encrypt certificate. Reachable only from your tailnet, but with
+TLS that strict clients (SnapSiphon included) trust — no ports opened to the
+internet, no cert management.
 
 ## Running behind a reverse proxy / Cloudflare Tunnel
 

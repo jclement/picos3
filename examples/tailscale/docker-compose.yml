@@ -1,0 +1,54 @@
+# picos3 on your tailnet, with TLS handled by Tailscale.
+#
+# The tailscale sidecar joins your tailnet as machine "picos3" and terminates
+# HTTPS at https://picos3.<your-tailnet>.ts.net using a real, publicly-trusted
+# Let's Encrypt certificate (via `tailscale serve`), proxying to picos3 over
+# localhost inside the shared network namespace. Nothing is exposed to the
+# public internet, but clients that insist on valid TLS (like SnapSiphon) are
+# happy.
+#
+# Setup:
+#   1. In the Tailscale admin console, enable MagicDNS and HTTPS certificates
+#      (DNS -> HTTPS Certificates -> Enable).
+#   2. Create an auth key (Settings -> Keys; a reusable, tagged key works well).
+#   3. cp .env.example .env  and fill in the values.
+#   4. docker compose up -d
+#   5. Point clients at https://picos3.<your-tailnet>.ts.net (path-style,
+#      bucket "picos3").
+
+services:
+  tailscale:
+    image: tailscale/tailscale:latest
+    hostname: picos3 # the tailnet machine name -> picos3.<tailnet>.ts.net
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SERVE_CONFIG=/config/serve.json
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - ./serve.json:/config/serve.json:ro
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - net_admin
+    restart: unless-stopped
+
+  picos3:
+    image: ghcr.io/jclement/picos3:latest
+    network_mode: service:tailscale # share the sidecar's namespace; picos3 is only reachable via the tailnet
+    depends_on:
+      - tailscale
+    environment:
+      - PICOS3_ACCESS_KEY=${PICOS3_ACCESS_KEY}
+      - PICOS3_SECRET_KEY=${PICOS3_SECRET_KEY}
+      - PICOS3_RETAIN=30d
+      - PICOS3_SCRUB_INTERVAL=24h
+      - PICOS3_MAX_SIZE=${PICOS3_MAX_SIZE:-0}
+      - PICOS3_STATS=true
+    volumes:
+      - picos3-data:/data
+    restart: unless-stopped
+
+volumes:
+  tailscale-state:
+  picos3-data:

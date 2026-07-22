@@ -46,11 +46,12 @@ func (s *Store) PurgeExpiredTrash() (int, error) {
 		}
 		if ext == ".data" {
 			purged++
+			s.mu.Lock()
 			if serr == nil {
-				s.mu.Lock()
 				s.trashSize -= info.Size()
-				s.mu.Unlock()
 			}
+			s.trashCount--
+			s.mu.Unlock()
 		}
 		s.pruneEmptyDirs(filepath.Dir(path), s.trashRoot())
 		return nil
@@ -127,5 +128,9 @@ func (s *Store) Scrub() (*ScrubResult, error) {
 			res.Corrupt = append(res.Corrupt, m.Key)
 		}
 	}
+	s.mu.Lock()
+	s.lastScrub = res
+	s.lastScrubTime = time.Now()
+	s.mu.Unlock()
 	return res, nil
 }

@@ -100,6 +100,7 @@ func main() {
 		retainStr   = flag.String("retain", envOr("PICOS3_RETAIN", "0"), "soft-delete retention window, e.g. 30d or 72h; deletes/overwrites keep the old version in trash/ for this long. 0 = hard deletes (env PICOS3_RETAIN)")
 		scrubStr    = flag.String("scrub-interval", envOr("PICOS3_SCRUB_INTERVAL", "0"), "re-verify object checksums on this interval, e.g. 24h; 0 = off (env PICOS3_SCRUB_INTERVAL)")
 		mpTTLStr    = flag.String("multipart-ttl", envOr("PICOS3_MULTIPART_TTL", "7d"), "abort multipart uploads idle longer than this; 0 = never (env PICOS3_MULTIPART_TTL)")
+		stats       = flag.Bool("stats", envBool("PICOS3_STATS"), "serve a public (unauthenticated) stats page at /stats (env PICOS3_STATS)")
 		logLevel    = flag.String("log-level", envOr("PICOS3_LOG_LEVEL", "info"), "log level: debug, info, warn, error (env PICOS3_LOG_LEVEL)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
@@ -156,6 +157,8 @@ func main() {
 		SecretKey: *secretKey,
 		Bucket:    *bucket,
 		Region:    *region,
+		Stats:     *stats,
+		Version:   version,
 	}, st, log)
 
 	httpSrv := &http.Server{

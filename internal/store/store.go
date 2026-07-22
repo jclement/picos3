@@ -63,9 +63,17 @@ type Store struct {
 	maxSize    int64
 	retain     time.Duration
 
-	mu        sync.Mutex
-	size      int64 // committed object bytes
-	trashSize int64 // soft-deleted bytes awaiting purge
+	mu          sync.Mutex
+	size        int64 // committed object bytes
+	trashSize   int64 // soft-deleted bytes awaiting purge
+	objectCount int64
+	trashCount  int64 // soft-deleted versions awaiting purge
+
+	lastScrub     *ScrubResult
+	lastScrubTime time.Time
+
+	histMu sync.Mutex
+	hist   *SizeHistogram
 }
 
 // Open initializes the directory layout and computes current usage.
@@ -76,7 +84,7 @@ func Open(root string, opts Options) (*Store, error) {
 			return nil, err
 		}
 	}
-	sum := func(dir string, total *int64) error {
+	sum := func(dir string, total, count *int64, countExt string) error {
 		return filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return err
@@ -86,15 +94,20 @@ func Open(root string, opts Options) (*Store, error) {
 				return err
 			}
 			*total += info.Size()
+			if countExt == "" || strings.HasSuffix(d.Name(), countExt) {
+				*count++
+			}
 			return nil
 		})
 	}
-	if err := sum(s.dataRoot(), &s.size); err != nil {
+	if err := sum(s.dataRoot(), &s.size, &s.objectCount, ""); err != nil {
 		return nil, err
 	}
-	if err := sum(s.trashRoot(), &s.trashSize); err != nil {
+	var trashDataBytes int64
+	if err := sum(s.trashRoot(), &trashDataBytes, &s.trashCount, ".data"); err != nil {
 		return nil, err
 	}
+	s.trashSize = trashDataBytes
 	return s, nil
 }
 
@@ -268,6 +281,11 @@ func (s *Store) commit(key, contentType, etag, md5hex, tmpPath string, n int64) 
 		return nil, mapPathErr(err)
 	}
 	s.size += n - oldSize
+	if !exists || preserve {
+		// brand-new key, or the old version moved to trash (which already
+		// decremented the live count)
+		s.objectCount++
+	}
 
 	info, err := os.Stat(dst)
 	if err != nil {
@@ -347,6 +365,7 @@ func (s *Store) Delete(key string) error {
 			return err
 		}
 		s.size -= info.Size()
+		s.objectCount--
 		os.Remove(s.metaPath(key))
 	}
 	s.pruneEmptyDirs(filepath.Dir(s.objPath(key)), s.dataRoot())
@@ -370,7 +389,9 @@ func (s *Store) moveToTrashLocked(key string, size int64) error {
 	// Best-effort for the sidecar; the data file is what matters.
 	os.Rename(s.metaPath(key), filepath.Join(dir, base+".meta"))
 	s.size -= size
+	s.objectCount--
 	s.trashSize += size
+	s.trashCount++
 	return nil
 }
 
