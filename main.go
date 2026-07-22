@@ -126,7 +126,7 @@ func main() {
 		region      = flag.String("region", envOr("PICOS3_REGION", "us-east-1"), "region reported to clients; any region is accepted for signing (env PICOS3_REGION)")
 		appendOnly  = flag.Bool("append-only", envBool("PICOS3_APPEND_ONLY"), "disallow overwriting or deleting existing objects (env PICOS3_APPEND_ONLY)")
 		maxSizeStr  = flag.String("max-size", envOr("PICOS3_MAX_SIZE", "0"), "maximum total store size, e.g. 50GB; 0 = unlimited (env PICOS3_MAX_SIZE)")
-		tlsCert     = flag.String("tls-cert", envOr("PICOS3_TLS_CERT", ""), "TLS certificate file; serves HTTPS when set with -tls-key (env PICOS3_TLS_CERT)")
+		tlsCert     = flag.String("tls-cert", envOr("PICOS3_TLS_CERT", ""), "TLS certificate file; serves HTTPS when set with --tls-key (env PICOS3_TLS_CERT)")
 		tlsKey      = flag.String("tls-key", envOr("PICOS3_TLS_KEY", ""), "TLS private key file (env PICOS3_TLS_KEY)")
 		acmeHost    = flag.String("acme-host", envOr("PICOS3_ACME_HOST", ""), "public hostname for automatic Let's Encrypt certificates; implies listening on :443 with an :80 challenge listener (env PICOS3_ACME_HOST)")
 		acmeEmail   = flag.String("acme-email", envOr("PICOS3_ACME_EMAIL", ""), "contact email for Let's Encrypt registration (env PICOS3_ACME_EMAIL)")
@@ -139,6 +139,23 @@ func main() {
 		logLevel    = flag.String("log-level", envOr("PICOS3_LOG_LEVEL", "info"), "log level: debug, info, warn, error (env PICOS3_LOG_LEVEL)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
+	// Render usage GNU-style: the flag package accepts -name and --name
+	// interchangeably; we advertise the long form.
+	flag.Usage = func() {
+		fmt.Fprintf(flag.CommandLine.Output(), "Usage: picos3 [options]\n\nOptions:\n")
+		flag.VisitAll(func(f *flag.Flag) {
+			name, usage := flag.UnquoteUsage(f)
+			line := "  --" + f.Name
+			if name != "" {
+				line += " " + name
+			}
+			fmt.Fprintf(flag.CommandLine.Output(), "%s\n    \t%s", line, usage)
+			if f.DefValue != "" && f.DefValue != "false" {
+				fmt.Fprintf(flag.CommandLine.Output(), " (default %s)", f.DefValue)
+			}
+			fmt.Fprintln(flag.CommandLine.Output())
+		})
+	}
 	flag.Parse()
 
 	if *showVersion {
@@ -146,7 +163,7 @@ func main() {
 		return
 	}
 	if *accessKey == "" || *secretKey == "" {
-		fmt.Fprintln(os.Stderr, "picos3: -access-key and -secret-key (or PICOS3_ACCESS_KEY / PICOS3_SECRET_KEY) are required")
+		fmt.Fprintln(os.Stderr, "picos3: --access-key and --secret-key (or PICOS3_ACCESS_KEY / PICOS3_SECRET_KEY) are required")
 		os.Exit(2)
 	}
 
@@ -163,17 +180,17 @@ func main() {
 	}
 	retain, err := parseDuration(*retainStr)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "picos3: -retain:", err)
+		fmt.Fprintln(os.Stderr, "picos3: --retain:", err)
 		os.Exit(2)
 	}
 	scrubInterval, err := parseDuration(*scrubStr)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "picos3: -scrub-interval:", err)
+		fmt.Fprintln(os.Stderr, "picos3: --scrub-interval:", err)
 		os.Exit(2)
 	}
 	mpTTL, err := parseDuration(*mpTTLStr)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "picos3: -multipart-ttl:", err)
+		fmt.Fprintln(os.Stderr, "picos3: --multipart-ttl:", err)
 		os.Exit(2)
 	}
 

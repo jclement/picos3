@@ -11,7 +11,7 @@ SDKs' signing modes, and [SnapSiphon](https://github.com/jclement).
 ## Quick start
 
 ```sh
-picos3 -access-key mykey -secret-key mysecret -data /srv/photos
+picos3 --access-key mykey --secret-key mysecret --data /srv/photos
 ```
 
 Then point any S3 client at `http://localhost:9000` with path-style
@@ -45,33 +45,33 @@ Every flag has a matching `PICOS3_*` environment variable; flags win.
 
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
-| `-access-key` | `PICOS3_ACCESS_KEY` | *(required)* | S3 access key ID |
-| `-secret-key` | `PICOS3_SECRET_KEY` | *(required)* | S3 secret key (prefer the env var) |
-| `-listen` | `PICOS3_LISTEN` | `:9000` | Listen address |
-| `-data` | `PICOS3_DATA` | `./data` | Storage directory |
-| `-bucket` | `PICOS3_BUCKET` | `picos3` | The one bucket this instance serves |
-| `-append-only` | `PICOS3_APPEND_ONLY` | off | Refuse overwrites and deletes of existing objects |
-| `-max-size` | `PICOS3_MAX_SIZE` | `0` (unlimited) | Total store cap (live + trash), e.g. `50GB`, `1TiB` |
-| `-retain` | `PICOS3_RETAIN` | `0` (off) | Soft-delete window, e.g. `30d`: deletes/overwrites keep the old version in `trash/` for this long |
-| `-scrub-interval` | `PICOS3_SCRUB_INTERVAL` | `0` (off) | Periodically re-read every object and verify its checksum, e.g. `24h` |
-| `-multipart-ttl` | `PICOS3_MULTIPART_TTL` | `7d` | Auto-abort multipart uploads idle this long (`0` = never) |
-| `-stats` | `PICOS3_STATS` | off | Serve a public (unauthenticated) stats page at `/stats` |
-| `-acme-host` | `PICOS3_ACME_HOST` | | Public hostname: fetch/renew Let's Encrypt certs automatically, listen on :443 (+ :80 for challenges) |
-| `-acme-email` | `PICOS3_ACME_EMAIL` | | Contact email for Let's Encrypt |
-| `-tailscale-tls` | `PICOS3_TAILSCALE_TLS` | off | Serve HTTPS with this node's `ts.net` cert, fetched from the local tailscaled (Caddy-style) |
-| `-tailscale-socket` | `PICOS3_TAILSCALE_SOCKET` | platform default | tailscaled LocalAPI socket path override |
-| `-region` | `PICOS3_REGION` | `us-east-1` | Region reported to clients (any region signs OK) |
-| `-tls-cert` / `-tls-key` | `PICOS3_TLS_CERT` / `_KEY` | | Serve HTTPS with your own certs |
-| `-log-level` | `PICOS3_LOG_LEVEL` | `info` | `debug` logs canonical requests on signature mismatches |
+| `--access-key` | `PICOS3_ACCESS_KEY` | *(required)* | S3 access key ID |
+| `--secret-key` | `PICOS3_SECRET_KEY` | *(required)* | S3 secret key (prefer the env var) |
+| `--listen` | `PICOS3_LISTEN` | `:9000` | Listen address |
+| `--data` | `PICOS3_DATA` | `./data` | Storage directory |
+| `--bucket` | `PICOS3_BUCKET` | `picos3` | The one bucket this instance serves |
+| `--append-only` | `PICOS3_APPEND_ONLY` | off | Refuse overwrites and deletes of existing objects |
+| `--max-size` | `PICOS3_MAX_SIZE` | `0` (unlimited) | Total store cap (live + trash), e.g. `50GB`, `1TiB` |
+| `--retain` | `PICOS3_RETAIN` | `0` (off) | Soft-delete window, e.g. `30d`: deletes/overwrites keep the old version in `trash/` for this long |
+| `--scrub-interval` | `PICOS3_SCRUB_INTERVAL` | `0` (off) | Periodically re-read every object and verify its checksum, e.g. `24h` |
+| `--multipart-ttl` | `PICOS3_MULTIPART_TTL` | `7d` | Auto-abort multipart uploads idle this long (`0` = never) |
+| `--stats` | `PICOS3_STATS` | off | Serve a public (unauthenticated) stats page at `/stats` |
+| `--acme-host` | `PICOS3_ACME_HOST` | | Public hostname: fetch/renew Let's Encrypt certs automatically, listen on :443 (+ :80 for challenges) |
+| `--acme-email` | `PICOS3_ACME_EMAIL` | | Contact email for Let's Encrypt |
+| `--tailscale-tls` | `PICOS3_TAILSCALE_TLS` | off | Serve HTTPS with this node's `ts.net` cert, fetched from the local tailscaled (Caddy-style) |
+| `--tailscale-socket` | `PICOS3_TAILSCALE_SOCKET` | platform default | tailscaled LocalAPI socket path override |
+| `--region` | `PICOS3_REGION` | `us-east-1` | Region reported to clients (any region signs OK) |
+| `--tls-cert` / `--tls-key` | `PICOS3_TLS_CERT` / `_KEY` | | Serve HTTPS with your own certs |
+| `--log-level` | `PICOS3_LOG_LEVEL` | `info` | `debug` logs canonical requests on signature mismatches |
 
-`-append-only` and `-max-size` make picos3 a nice ransomware-resistant backup
+`--append-only` and `--max-size` make picos3 a nice ransomware-resistant backup
 target: a leaked key can add data but can never destroy what's already there.
-`-retain 30d` is the softer variant: normal S3 semantics, but every delete or
+`--retain 30d` is the softer variant: normal S3 semantics, but every delete or
 overwrite parks the previous version in a browsable `trash/` tree for 30 days
-(restore = move the file back). Trash counts toward `-max-size` — the cap is
+(restore = move the file back). Trash counts toward `--max-size` — the cap is
 real disk usage — and is purged automatically as versions expire.
 
-With `-scrub-interval 24h` the store re-reads every object daily and verifies
+With `--scrub-interval 24h` the store re-reads every object daily and verifies
 its MD5 (kept for multipart objects too), logging any corruption — cheap
 bit-rot detection for long-lived archives.
 
@@ -100,12 +100,12 @@ bit-rot detection for long-lived archives.
 - Path-style **and** virtual-host-style addressing (`bucket.host`).
 - `GET /healthz` liveness endpoint (no auth).
 - Graceful shutdown, request logging, TLS three ways: your own certs,
-  automatic Let's Encrypt (`-acme-host`), or Tailscale node certs
-  (`-tailscale-tls`).
+  automatic Let's Encrypt (`--acme-host`), or Tailscale node certs
+  (`--tailscale-tls`).
 
 ## Stats page
 
-`-stats` serves a self-contained status page at `/stats` — inline CSS + SVG,
+`--stats` serves a self-contained status page at `/stats` — inline CSS + SVG,
 no scripts, no external requests, light/dark aware. It shows volumes, object
 counts, trash held under retention, a capacity meter, an object-size
 histogram, request counters (including auth failures), and the last scrub
@@ -117,11 +117,11 @@ for 5 minutes, so hammering the page can't make the server do expensive work.
 ## Deploying on a tailnet (Tailscale + TLS)
 
 picos3 can fetch TLS certificates directly from a local `tailscaled`, the
-same way Caddy does: with `-tailscale-tls` it serves HTTPS on :443 and asks
+same way Caddy does: with `--tailscale-tls` it serves HTTPS on :443 and asks
 tailscaled (over its LocalAPI socket) for the node's real Let's Encrypt
 certificate for `<machine>.<tailnet>.ts.net`, renewals included. Requires
 MagicDNS + HTTPS certificates enabled on the tailnet; on a host that already
-runs Tailscale, `picos3 -tailscale-tls ...` is all it takes.
+runs Tailscale, `picos3 --tailscale-tls ...` is all it takes.
 
 [examples/tailscale/](examples/tailscale/) has a Docker Compose file pairing
 picos3 with a Tailscale sidecar this way — reachable only from your tailnet,
@@ -142,7 +142,7 @@ large uploads need a multipart-capable client or bigger limits.
 ## Deliberately out of scope
 
 One bucket per process (run more instances for more stores), no S3-API
-versioning (use `-retain` for time-boxed history instead; the version
+versioning (use `--retain` for time-boxed history instead; the version
 history in `trash/` is filesystem-level, not exposed through the API), no
 ACL/policy enforcement (one key, full access), no website hosting or
 notifications. Keys map to file paths, so `a` and `a/b` can't both exist,
