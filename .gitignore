@@ -1,0 +1,12 @@
+# Scratch notes — never commit
+idea.md
+idea.md.md
+
+# Build output
+/picos3
+/picos3.exe
+dist/
+
+# Local data
+/data/
+*.log

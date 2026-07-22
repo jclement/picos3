@@ -1,0 +1,98 @@
+version: 2
+
+project_name: picos3
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: picos3
+    main: .
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - README.md
+      - LICENSE
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  use: github-native
+
+release:
+  github:
+    owner: jclement
+    name: picos3
+
+brews:
+  - name: picos3
+    repository:
+      owner: jclement
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    directory: Formula
+    homepage: https://github.com/jclement/picos3
+    description: Tiny single-bucket S3-compatible object store
+    license: MIT
+    install: |
+      bin.install "picos3"
+    test: |
+      system "#{bin}/picos3", "-version"
+
+dockers:
+  - id: picos3-amd64
+    use: buildx
+    goos: linux
+    goarch: amd64
+    dockerfile: Dockerfile
+    image_templates:
+      - ghcr.io/jclement/picos3:{{ .Version }}-amd64
+    build_flag_templates:
+      - --platform=linux/amd64
+      - --label=org.opencontainers.image.title=picos3
+      - --label=org.opencontainers.image.description=Tiny single-bucket S3-compatible object store
+      - --label=org.opencontainers.image.source=https://github.com/jclement/picos3
+      - --label=org.opencontainers.image.version={{ .Version }}
+      - --label=org.opencontainers.image.licenses=MIT
+  - id: picos3-arm64
+    use: buildx
+    goos: linux
+    goarch: arm64
+    dockerfile: Dockerfile
+    image_templates:
+      - ghcr.io/jclement/picos3:{{ .Version }}-arm64
+    build_flag_templates:
+      - --platform=linux/arm64
+      - --label=org.opencontainers.image.title=picos3
+      - --label=org.opencontainers.image.description=Tiny single-bucket S3-compatible object store
+      - --label=org.opencontainers.image.source=https://github.com/jclement/picos3
+      - --label=org.opencontainers.image.version={{ .Version }}
+      - --label=org.opencontainers.image.licenses=MIT
+
+docker_manifests:
+  - name_template: ghcr.io/jclement/picos3:{{ .Version }}
+    image_templates:
+      - ghcr.io/jclement/picos3:{{ .Version }}-amd64
+      - ghcr.io/jclement/picos3:{{ .Version }}-arm64
+  - name_template: ghcr.io/jclement/picos3:latest
+    image_templates:
+      - ghcr.io/jclement/picos3:{{ .Version }}-amd64
+      - ghcr.io/jclement/picos3:{{ .Version }}-arm64
