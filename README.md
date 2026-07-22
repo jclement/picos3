@@ -58,6 +58,8 @@ Every flag has a matching `PICOS3_*` environment variable; flags win.
 | `-stats` | `PICOS3_STATS` | off | Serve a public (unauthenticated) stats page at `/stats` |
 | `-acme-host` | `PICOS3_ACME_HOST` | | Public hostname: fetch/renew Let's Encrypt certs automatically, listen on :443 (+ :80 for challenges) |
 | `-acme-email` | `PICOS3_ACME_EMAIL` | | Contact email for Let's Encrypt |
+| `-tailscale-tls` | `PICOS3_TAILSCALE_TLS` | off | Serve HTTPS with this node's `ts.net` cert, fetched from the local tailscaled (Caddy-style) |
+| `-tailscale-socket` | `PICOS3_TAILSCALE_SOCKET` | platform default | tailscaled LocalAPI socket path override |
 | `-region` | `PICOS3_REGION` | `us-east-1` | Region reported to clients (any region signs OK) |
 | `-tls-cert` / `-tls-key` | `PICOS3_TLS_CERT` / `_KEY` | | Serve HTTPS with your own certs |
 | `-log-level` | `PICOS3_LOG_LEVEL` | `info` | `debug` logs canonical requests on signature mismatches |
@@ -97,8 +99,9 @@ bit-rot detection for long-lived archives.
   object-lock / replication queries so SDK probes don't trip.
 - Path-style **and** virtual-host-style addressing (`bucket.host`).
 - `GET /healthz` liveness endpoint (no auth).
-- Graceful shutdown, request logging, TLS (own certs or automatic Let's
-  Encrypt via `-acme-host`).
+- Graceful shutdown, request logging, TLS three ways: your own certs,
+  automatic Let's Encrypt (`-acme-host`), or Tailscale node certs
+  (`-tailscale-tls`).
 
 ## Stats page
 
@@ -113,12 +116,17 @@ for 5 minutes, so hammering the page can't make the server do expensive work.
 
 ## Deploying on a tailnet (Tailscale + TLS)
 
-[examples/tailscale/](examples/tailscale/) has a Docker Compose file that
-pairs picos3 with a Tailscale sidecar: the store joins your tailnet as
-`picos3.<tailnet>.ts.net` with `tailscale serve` terminating HTTPS using a
-real Let's Encrypt certificate. Reachable only from your tailnet, but with
-TLS that strict clients (SnapSiphon included) trust — no ports opened to the
-internet, no cert management.
+picos3 can fetch TLS certificates directly from a local `tailscaled`, the
+same way Caddy does: with `-tailscale-tls` it serves HTTPS on :443 and asks
+tailscaled (over its LocalAPI socket) for the node's real Let's Encrypt
+certificate for `<machine>.<tailnet>.ts.net`, renewals included. Requires
+MagicDNS + HTTPS certificates enabled on the tailnet; on a host that already
+runs Tailscale, `picos3 -tailscale-tls ...` is all it takes.
+
+[examples/tailscale/](examples/tailscale/) has a Docker Compose file pairing
+picos3 with a Tailscale sidecar this way — reachable only from your tailnet,
+but with TLS that strict clients (SnapSiphon included) trust. No ports
+opened to the internet, no reverse proxy, no cert management.
 
 ## Running behind a reverse proxy / Cloudflare Tunnel
 

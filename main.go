@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,9 +15,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/tailscale/tscert"
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/jclement/picos3/internal/server"
@@ -83,6 +86,36 @@ func parseDuration(s string) (time.Duration, error) {
 	return time.ParseDuration(s)
 }
 
+// tsCertCache wraps tscert.GetCertificate (which asks the local tailscaled
+// for the node's LetsEncrypt cert over its LocalAPI socket) with a small
+// in-memory cache, so S3 clients opening many connections don't do a
+// LocalAPI round-trip per TLS handshake. tailscaled owns issuance/renewal.
+type tsCertCache struct {
+	mu    sync.Mutex
+	certs map[string]*tls.Certificate
+}
+
+func (c *tsCertCache) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	name := hello.ServerName
+	c.mu.Lock()
+	cached := c.certs[name]
+	c.mu.Unlock()
+	if cached != nil && cached.Leaf != nil && time.Now().Before(cached.Leaf.NotAfter.Add(-2*time.Hour)) {
+		return cached, nil
+	}
+	cert, err := tscert.GetCertificate(hello)
+	if err != nil {
+		if cached != nil { // serve a still-valid cached cert over a transient LocalAPI error
+			return cached, nil
+		}
+		return nil, err
+	}
+	c.mu.Lock()
+	c.certs[name] = cert
+	c.mu.Unlock()
+	return cert, nil
+}
+
 func main() {
 	var (
 		listen      = flag.String("listen", envOr("PICOS3_LISTEN", ":9000"), "listen address (env PICOS3_LISTEN)")
@@ -97,6 +130,8 @@ func main() {
 		tlsKey      = flag.String("tls-key", envOr("PICOS3_TLS_KEY", ""), "TLS private key file (env PICOS3_TLS_KEY)")
 		acmeHost    = flag.String("acme-host", envOr("PICOS3_ACME_HOST", ""), "public hostname for automatic Let's Encrypt certificates; implies listening on :443 with an :80 challenge listener (env PICOS3_ACME_HOST)")
 		acmeEmail   = flag.String("acme-email", envOr("PICOS3_ACME_EMAIL", ""), "contact email for Let's Encrypt registration (env PICOS3_ACME_EMAIL)")
+		tsTLS       = flag.Bool("tailscale-tls", envBool("PICOS3_TAILSCALE_TLS"), "fetch TLS certs for this node's ts.net name from the local tailscaled; implies listening on :443 (env PICOS3_TAILSCALE_TLS)")
+		tsSocket    = flag.String("tailscale-socket", envOr("PICOS3_TAILSCALE_SOCKET", ""), "path to the tailscaled LocalAPI socket, if not the platform default (env PICOS3_TAILSCALE_SOCKET)")
 		retainStr   = flag.String("retain", envOr("PICOS3_RETAIN", "0"), "soft-delete retention window, e.g. 30d or 72h; deletes/overwrites keep the old version in trash/ for this long. 0 = hard deletes (env PICOS3_RETAIN)")
 		scrubStr    = flag.String("scrub-interval", envOr("PICOS3_SCRUB_INTERVAL", "0"), "re-verify object checksums on this interval, e.g. 24h; 0 = off (env PICOS3_SCRUB_INTERVAL)")
 		mpTTLStr    = flag.String("multipart-ttl", envOr("PICOS3_MULTIPART_TTL", "7d"), "abort multipart uploads idle longer than this; 0 = never (env PICOS3_MULTIPART_TTL)")
@@ -217,9 +252,28 @@ func main() {
 	log.Info("picos3 starting",
 		"version", version, "listen", *listen, "data", *dataDir, "bucket", *bucket,
 		"appendOnly", *appendOnly, "maxSize", maxSize, "used", st.Used(), "trash", st.TrashUsed(),
-		"retain", retain.String(), "tls", *tlsCert != "" || *acmeHost != "")
+		"retain", retain.String(), "tls", *tlsCert != "" || *acmeHost != "" || *tsTLS)
 
 	switch {
+	case *tsTLS:
+		if *tsSocket != "" {
+			tscert.TailscaledSocket = *tsSocket
+		}
+		if *listen == ":9000" { // untouched default: TLS implies the standard port
+			httpSrv.Addr = ":443"
+		}
+		httpSrv.TLSConfig = &tls.Config{
+			GetCertificate: (&tsCertCache{certs: map[string]*tls.Certificate{}}).getCertificate,
+			MinVersion:     tls.VersionTLS12,
+		}
+		if ts, terr := tscert.GetStatus(context.Background()); terr != nil {
+			log.Warn("tailscaled not reachable yet; certs will be fetched on first connection", "err", terr)
+		} else if len(ts.CertDomains) > 0 {
+			log.Info("tailscale TLS enabled", "host", ts.CertDomains[0], "listen", httpSrv.Addr)
+		} else {
+			log.Warn("tailscale TLS enabled but tailnet reports no cert domains — enable MagicDNS + HTTPS certificates in the admin console")
+		}
+		err = httpSrv.ListenAndServeTLS("", "")
 	case *acmeHost != "":
 		m := &autocert.Manager{
 			Prompt: autocert.AcceptTOS,

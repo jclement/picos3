@@ -1,11 +1,12 @@
-# picos3 on your tailnet, with TLS handled by Tailscale.
+# picos3 on your tailnet, with TLS certs fetched straight from tailscaled.
 #
-# The tailscale sidecar joins your tailnet as machine "picos3" and terminates
-# HTTPS at https://picos3.<your-tailnet>.ts.net using a real, publicly-trusted
-# Let's Encrypt certificate (via `tailscale serve`), proxying to picos3 over
-# localhost inside the shared network namespace. Nothing is exposed to the
-# public internet, but clients that insist on valid TLS (like SnapSiphon) are
-# happy.
+# The tailscale sidecar joins your tailnet as machine "picos3". picos3 shares
+# its network namespace and serves HTTPS itself on :443, fetching (and
+# auto-renewing) the real Let's Encrypt certificate for
+# picos3.<your-tailnet>.ts.net from tailscaled's LocalAPI socket — the same
+# mechanism Caddy uses. No reverse proxy, no serve config, nothing exposed to
+# the public internet, but clients that insist on valid TLS (like SnapSiphon)
+# are happy.
 #
 # Setup:
 #   1. In the Tailscale admin console, enable MagicDNS and HTTPS certificates
@@ -23,10 +24,11 @@ services:
     environment:
       - TS_AUTHKEY=${TS_AUTHKEY}
       - TS_STATE_DIR=/var/lib/tailscale
-      - TS_SERVE_CONFIG=/config/serve.json
+      - TS_SOCKET=/var/run/tailscale/tailscaled.sock
+      - TS_PERMIT_CERT_UID=1000 # let the picos3 user fetch certs over the LocalAPI
     volumes:
       - tailscale-state:/var/lib/tailscale
-      - ./serve.json:/config/serve.json:ro
+      - tailscale-socket:/var/run/tailscale
     devices:
       - /dev/net/tun:/dev/net/tun
     cap_add:
@@ -41,14 +43,18 @@ services:
     environment:
       - PICOS3_ACCESS_KEY=${PICOS3_ACCESS_KEY}
       - PICOS3_SECRET_KEY=${PICOS3_SECRET_KEY}
+      - PICOS3_TAILSCALE_TLS=true
+      - PICOS3_LISTEN=:443
       - PICOS3_RETAIN=30d
       - PICOS3_SCRUB_INTERVAL=24h
       - PICOS3_MAX_SIZE=${PICOS3_MAX_SIZE:-0}
       - PICOS3_STATS=true
     volumes:
       - picos3-data:/data
+      - tailscale-socket:/var/run/tailscale:ro
     restart: unless-stopped
 
 volumes:
   tailscale-state:
+  tailscale-socket:
   picos3-data:
