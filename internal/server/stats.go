@@ -32,8 +32,12 @@ type metrics struct {
 	status4xx atomic.Int64
 	status5xx atomic.Int64
 	authFail  atomic.Int64
-	bytesIn   atomic.Int64
-	bytesOut  atomic.Int64
+	// Writes the store refused by policy — working as configured, so they
+	// are surfaced separately from auth failures.
+	immutableDenied atomic.Int64
+	quotaDenied     atomic.Int64
+	bytesIn         atomic.Int64
+	bytesOut        atomic.Int64
 
 	// 24 hourly buckets keyed by absolute unix hour, so stale buckets from a
 	// previous day are recognizable and rendered as zero.
@@ -246,6 +250,19 @@ func (s *Server) buildStatsPage() ([]byte, error) {
 	if up := s.store.UploadsInProgress(); up > 0 {
 		page.Tiles = append(page.Tiles, statTile{Label: "uploads in flight", Value: fmt.Sprintf("%d", up), Sub: "multipart"})
 	}
+	if blocked := s.metrics.immutableDenied.Load() + s.metrics.quotaDenied.Load(); blocked > 0 {
+		sub := ""
+		if n := s.metrics.immutableDenied.Load(); n > 0 {
+			sub = humanCount(n) + " append-only"
+		}
+		if n := s.metrics.quotaDenied.Load(); n > 0 {
+			if sub != "" {
+				sub += " · "
+			}
+			sub += humanCount(n) + " quota"
+		}
+		page.Tiles = append(page.Tiles, statTile{Label: "blocked writes", Value: humanCount(blocked), Sub: sub})
+	}
 	page.Tiles = append(page.Tiles,
 		statTile{Label: "requests", Value: humanCount(s.metrics.total()), Sub: humanCount(s.metrics.authFail.Load()) + " auth failures"},
 		statTile{Label: "traffic", Value: humanBytes(s.metrics.bytesIn.Load()) + " in", Sub: humanBytes(s.metrics.bytesOut.Load()) + " out"},
@@ -322,6 +339,9 @@ func (s *Server) buildStatsPage() ([]byte, error) {
 	for i, name := range methodNames {
 		page.Methods = append(page.Methods, statTile{Label: name, Value: humanCount(s.metrics.byMethod[i].Load())})
 	}
+	page.Methods = append(page.Methods,
+		statTile{Label: "4xx", Value: humanCount(s.metrics.status4xx.Load())},
+		statTile{Label: "5xx", Value: humanCount(s.metrics.status5xx.Load())})
 
 	var buf strings.Builder
 	if err := statsTemplate.Execute(&buf, page); err != nil {
@@ -355,6 +375,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter) {
 		fmt.Sprintf(`picos3_responses_total{class="5xx"} %d`, s.metrics.status5xx.Load()))
 	emit("picos3_auth_failures_total", "Requests rejected at authentication.", "counter",
 		fmt.Sprintf("picos3_auth_failures_total %d", s.metrics.authFail.Load()))
+	emit("picos3_blocked_writes_total", "Writes refused by store policy.", "counter",
+		fmt.Sprintf(`picos3_blocked_writes_total{reason="immutable"} %d`, s.metrics.immutableDenied.Load()),
+		fmt.Sprintf(`picos3_blocked_writes_total{reason="quota"} %d`, s.metrics.quotaDenied.Load()))
 	emit("picos3_bytes_received_total", "Request body bytes received.", "counter",
 		fmt.Sprintf("picos3_bytes_received_total %d", s.metrics.bytesIn.Load()))
 	emit("picos3_bytes_sent_total", "Response body bytes sent.", "counter",

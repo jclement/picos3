@@ -173,6 +173,12 @@ func (s *Server) writeXML(w http.ResponseWriter, status int, v any) {
 }
 
 func (s *Server) writeError(w http.ResponseWriter, r *http.Request, e *apiError) {
+	switch e.Code {
+	case "ObjectImmutable":
+		s.metrics.immutableDenied.Add(1)
+	case "QuotaExceeded":
+		s.metrics.quotaDenied.Add(1)
+	}
 	s.writeXML(w, e.Status, errorResponse{
 		Code: e.Code, Message: e.Message,
 		Resource:  r.URL.Path,
@@ -186,7 +192,11 @@ func mapErr(err error) *apiError {
 	case errors.Is(err, store.ErrNotFound):
 		return errNoSuchKey()
 	case errors.Is(err, store.ErrAppendOnly):
-		return errAccessDenied("this store is append-only; existing objects cannot be overwritten or deleted")
+		// Deliberately NOT AccessDenied: that code reads as a credential
+		// problem in clients and dashboards. This is the store working as
+		// configured.
+		return &apiError{Code: "ObjectImmutable", Status: http.StatusForbidden,
+			Message: "this store is append-only; existing objects cannot be overwritten or deleted"}
 	case errors.Is(err, store.ErrQuota):
 		return &apiError{Code: "QuotaExceeded", Status: http.StatusForbidden, Message: "The store's configured maximum size would be exceeded."}
 	case errors.Is(err, store.ErrInvalidKey):

@@ -142,6 +142,38 @@ func TestMetricsEndpoint(t *testing.T) {
 	}
 }
 
+func TestBlockedWritesCountedSeparately(t *testing.T) {
+	st, err := store.Open(t.TempDir(), store.Options{AppendOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s := New(Config{AccessKey: testAccess, SecretKey: testSecret, Bucket: testBucket, Region: "us-east-1", Metrics: true}, st, log)
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	e := &env{srv: ts, signer: &testSigner{accessKey: testAccess, secretKey: testSecret, region: "us-east-1"}, store: st}
+
+	wantStatus(t, e.put(t, "locked", []byte("v1"), nil), 200)
+	wantStatus(t, e.put(t, "locked", []byte("v2"), nil), 403)
+	wantStatus(t, e.put(t, "locked", []byte("v3"), nil), 403)
+
+	if got := s.metrics.immutableDenied.Load(); got != 2 {
+		t.Errorf("immutableDenied = %d, want 2", got)
+	}
+	if got := s.metrics.authFail.Load(); got != 0 {
+		t.Errorf("authFail = %d — append-only denials must not count as auth failures", got)
+	}
+
+	resp, err := ts.Client().Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := wantStatus(t, resp, 200)
+	if !strings.Contains(body, `picos3_blocked_writes_total{reason="immutable"} 2`) {
+		t.Errorf("metrics missing blocked writes: %s", body)
+	}
+}
+
 func TestStatsCountsAuthFailures(t *testing.T) {
 	st, err := store.Open(t.TempDir(), store.Options{})
 	if err != nil {

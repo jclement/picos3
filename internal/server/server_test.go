@@ -285,10 +285,13 @@ func TestAppendOnly(t *testing.T) {
 	e := newEnv(t, true, 0)
 	wantStatus(t, e.put(t, "immutable", []byte("v1"), nil), 200)
 
-	// Overwrite refused.
+	// Overwrite refused — with a code distinct from credential failures.
 	body := wantStatus(t, e.put(t, "immutable", []byte("v2"), nil), 403)
-	if !strings.Contains(body, "AccessDenied") {
+	if !strings.Contains(body, "ObjectImmutable") {
 		t.Errorf("body = %s", body)
+	}
+	if strings.Contains(body, "AccessDenied") {
+		t.Errorf("append-only denial must not read as an auth error: %s", body)
 	}
 	// Delete refused.
 	resp := doSigned(t, e.srv.Client(), e.signer, "DELETE", e.url("/"+testBucket+"/immutable"), nil, nil, "")
