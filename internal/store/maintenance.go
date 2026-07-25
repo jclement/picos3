@@ -82,7 +82,7 @@ func (s *Store) CleanupUploads(ttl time.Duration) (int, error) {
 			}
 		}
 		if !newest.IsZero() && newest.Before(cutoff) {
-			if os.RemoveAll(s.uploadDir(u.ID)) == nil {
+			if s.AbortMultipartForKey(u.ID, u.Key) == nil {
 				aborted++
 			}
 		}
@@ -107,17 +107,18 @@ func (s *Store) Scrub() (*ScrubResult, error) {
 	}
 	res := &ScrubResult{}
 	for _, m := range metas {
-		want := s.loadSidecar(m.Key).MD5
-		if want == "" && !strings.Contains(m.ETag, "-") {
-			want = m.ETag // pre-MD5-sidecar objects: single-PUT ETag is the MD5
-		}
-		if want == "" {
-			res.Skipped++
-			continue
-		}
-		f, err := os.Open(s.objPath(m.Key))
+		current, f, err := s.Open(m.Key)
 		if err != nil {
 			res.Corrupt = append(res.Corrupt, m.Key)
+			continue
+		}
+		want := current.MD5
+		if want == "" && !strings.Contains(current.ETag, "-") {
+			want = current.ETag // pre-MD5-sidecar objects: single-PUT ETag is the MD5
+		}
+		if want == "" {
+			f.Close()
+			res.Skipped++
 			continue
 		}
 		h := md5.New()

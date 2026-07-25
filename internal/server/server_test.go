@@ -13,6 +13,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -413,6 +415,84 @@ func TestStreamingChunkedUpload(t *testing.T) {
 	readBody(t, resp)
 }
 
+func TestStreamingUploadRequiresAnnouncedTrailer(t *testing.T) {
+	e := newEnv(t, false, 0)
+	req, _ := http.NewRequest("PUT", e.url("/"+testBucket+"/missing-trailer"), nil)
+	req.Header.Set("Content-Encoding", "aws-chunked")
+	req.Header.Set("x-amz-decoded-content-length", "4")
+	req.Header.Set("x-amz-trailer", "x-amz-checksum-crc32")
+	e.signer.sign(req, streamingUnsignedTrailer, time.Now())
+	wire := []byte("4\r\ndata\r\n0\r\n\r\n")
+	req.Body = io.NopCloser(bytes.NewReader(wire))
+	req.ContentLength = int64(len(wire))
+	resp, err := e.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := wantStatus(t, resp, 400)
+	if !strings.Contains(body, "BadDigest") {
+		t.Fatalf("response: %s", body)
+	}
+}
+
+func TestStreamingSignedTrailer(t *testing.T) {
+	e := newEnv(t, false, 0)
+	payload := []byte("signed trailer payload")
+	crc := crc32.ChecksumIEEE(payload)
+	var raw [4]byte
+	binary.BigEndian.PutUint32(raw[:], crc)
+	checksum := base64.StdEncoding.EncodeToString(raw[:])
+
+	req, _ := http.NewRequest("PUT", e.url("/"+testBucket+"/signed-trailer"), nil)
+	req.Header.Set("Content-Encoding", "aws-chunked")
+	req.Header.Set("x-amz-decoded-content-length", strconv.Itoa(len(payload)))
+	req.Header.Set("x-amz-trailer", "x-amz-checksum-crc32")
+	e.signer.sign(req, streamingSignedTrailer, time.Now())
+	amzDate := req.Header.Get("x-amz-date")
+	scope := amzDate[:8] + "/us-east-1/s3/aws4_request"
+	key := signingKey(testSecret, amzDate[:8], "us-east-1", "s3")
+	authz := req.Header.Get("Authorization")
+	seed := authz[strings.Index(authz, "Signature=")+len("Signature="):]
+	wire := buildSignedTrailerBody(payload, key, amzDate, scope, seed, "x-amz-checksum-crc32", checksum)
+	req.Body = io.NopCloser(bytes.NewReader(wire))
+	req.ContentLength = int64(len(wire))
+	resp, err := e.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, resp, 200)
+	if got := resp.Header.Get("x-amz-checksum-crc32"); got != checksum {
+		t.Fatalf("PUT checksum response = %q", got)
+	}
+	resp = doSigned(t, e.srv.Client(), e.signer, "GET", e.url("/"+testBucket+"/signed-trailer"), nil, nil, "")
+	if body := wantStatus(t, resp, 200); body != string(payload) {
+		t.Fatalf("stored body = %q", body)
+	}
+	if got := resp.Header.Get("Content-Encoding"); got != "" {
+		t.Fatalf("stored Content-Encoding = %q", got)
+	}
+
+	req, _ = http.NewRequest("PUT", e.url("/"+testBucket+"/bad-signed-trailer"), nil)
+	req.Header.Set("Content-Encoding", "aws-chunked")
+	req.Header.Set("x-amz-decoded-content-length", strconv.Itoa(len(payload)))
+	req.Header.Set("x-amz-trailer", "x-amz-checksum-crc32")
+	e.signer.sign(req, streamingSignedTrailer, time.Now())
+	amzDate = req.Header.Get("x-amz-date")
+	scope = amzDate[:8] + "/us-east-1/s3/aws4_request"
+	key = signingKey(testSecret, amzDate[:8], "us-east-1", "s3")
+	authz = req.Header.Get("Authorization")
+	seed = authz[strings.Index(authz, "Signature=")+len("Signature="):]
+	wire = buildSignedTrailerBody(payload, key, amzDate, scope, seed, "x-amz-checksum-crc32", checksum)
+	wire[len(wire)-6] ^= 1
+	req.Body = io.NopCloser(bytes.NewReader(wire))
+	req.ContentLength = int64(len(wire))
+	resp, err = e.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, resp, 403)
+}
+
 func TestMultipart(t *testing.T) {
 	e := newEnv(t, false, 0)
 	part1 := bytes.Repeat([]byte("A"), 5<<20)
@@ -487,7 +567,9 @@ func TestBatchDelete(t *testing.T) {
 	wantStatus(t, e.put(t, "d2", []byte("2"), nil), 200)
 
 	delXML := `<Delete><Object><Key>d1</Key></Object><Object><Key>d2</Key></Object></Delete>`
-	resp := doSigned(t, e.srv.Client(), e.signer, "POST", e.url("/"+testBucket+"?delete="), []byte(delXML), nil, "")
+	sum := md5.Sum([]byte(delXML))
+	resp := doSigned(t, e.srv.Client(), e.signer, "POST", e.url("/"+testBucket+"?delete="), []byte(delXML),
+		map[string]string{"Content-MD5": base64.StdEncoding.EncodeToString(sum[:])}, "")
 	body := wantStatus(t, resp, 200)
 	if strings.Count(body, "<Deleted>") != 2 {
 		t.Errorf("body = %s", body)
@@ -542,6 +624,261 @@ func TestKeyValidation(t *testing.T) {
 		body := readBody(t, resp)
 		if resp.StatusCode == 200 {
 			t.Errorf("key %q accepted; body %s", k, body)
+		}
+	}
+}
+
+func TestMultipartUploadIDIsBoundToKey(t *testing.T) {
+	e := newEnv(t, false, 0)
+	resp := doSigned(t, e.srv.Client(), e.signer, "POST", e.url("/"+testBucket+"/right?uploads"), nil, nil, "")
+	var init initiateMultipartUploadResult
+	if err := xml.Unmarshal([]byte(wantStatus(t, resp, 200)), &init); err != nil {
+		t.Fatal(err)
+	}
+	resp = doSigned(t, e.srv.Client(), e.signer, "PUT",
+		e.url("/"+testBucket+"/wrong?partNumber=1&uploadId="+init.UploadID), []byte("part"), nil, "")
+	wantStatus(t, resp, 404)
+	resp = doSigned(t, e.srv.Client(), e.signer, "GET",
+		e.url("/"+testBucket+"/wrong?uploadId="+init.UploadID), nil, nil, "")
+	wantStatus(t, resp, 404)
+	resp = doSigned(t, e.srv.Client(), e.signer, "DELETE",
+		e.url("/"+testBucket+"/wrong?uploadId="+init.UploadID), nil, nil, "")
+	wantStatus(t, resp, 404)
+	resp = doSigned(t, e.srv.Client(), e.signer, "DELETE",
+		e.url("/"+testBucket+"/right?uploadId="+init.UploadID), nil, nil, "")
+	wantStatus(t, resp, 204)
+}
+
+func TestMultipartFullObjectChecksum(t *testing.T) {
+	e := newEnv(t, false, 0)
+	payload := []byte("multipart checksum")
+	crc := crc32.ChecksumIEEE(payload)
+	var raw [4]byte
+	binary.BigEndian.PutUint32(raw[:], crc)
+	checksum := base64.StdEncoding.EncodeToString(raw[:])
+
+	resp := doSigned(t, e.srv.Client(), e.signer, "POST", e.url("/"+testBucket+"/checked?uploads"), nil,
+		map[string]string{"x-amz-checksum-algorithm": "CRC32", "x-amz-checksum-type": "FULL_OBJECT"}, "")
+	var init initiateMultipartUploadResult
+	if err := xml.Unmarshal([]byte(wantStatus(t, resp, 200)), &init); err != nil {
+		t.Fatal(err)
+	}
+	resp = doSigned(t, e.srv.Client(), e.signer, "PUT",
+		e.url("/"+testBucket+"/checked?partNumber=1&uploadId="+init.UploadID), payload,
+		map[string]string{"x-amz-checksum-crc32": checksum}, "")
+	wantStatus(t, resp, 200)
+	etag := resp.Header.Get("ETag")
+	if got := resp.Header.Get("x-amz-checksum-crc32"); got != checksum {
+		t.Fatalf("part checksum response = %q", got)
+	}
+	completeXML := `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>` + etag +
+		`</ETag><ChecksumCRC32>` + checksum + `</ChecksumCRC32></Part></CompleteMultipartUpload>`
+	resp = doSigned(t, e.srv.Client(), e.signer, "POST",
+		e.url("/"+testBucket+"/checked?uploadId="+init.UploadID), []byte(completeXML),
+		map[string]string{"x-amz-checksum-crc32": checksum}, "")
+	body := wantStatus(t, resp, 200)
+	if !strings.Contains(body, "<ChecksumCRC32>"+checksum+"</ChecksumCRC32>") ||
+		!strings.Contains(body, "<ChecksumType>FULL_OBJECT</ChecksumType>") {
+		t.Fatalf("complete response: %s", body)
+	}
+
+	resp = doSigned(t, e.srv.Client(), e.signer, "GET", e.url("/"+testBucket+"/checked"), nil,
+		map[string]string{"x-amz-checksum-mode": "ENABLED"}, "")
+	wantStatus(t, resp, 200)
+	if got := resp.Header.Get("x-amz-checksum-crc32"); got != checksum {
+		t.Fatalf("GET checksum = %q", got)
+	}
+}
+
+func TestMultipartCompositeChecksum(t *testing.T) {
+	e := newEnv(t, false, 0)
+	payload := []byte("composite checksum")
+	partCRC := crc32.ChecksumIEEE(payload)
+	var partRaw [4]byte
+	binary.BigEndian.PutUint32(partRaw[:], partCRC)
+	partChecksum := base64.StdEncoding.EncodeToString(partRaw[:])
+
+	compositeHash := crc32.NewIEEE()
+	_, _ = compositeHash.Write(partRaw[:])
+	compositeChecksum := base64.StdEncoding.EncodeToString(compositeHash.Sum(nil)) + "-1"
+
+	resp := doSigned(t, e.srv.Client(), e.signer, "POST", e.url("/"+testBucket+"/composite?uploads"), nil,
+		map[string]string{"x-amz-checksum-algorithm": "CRC32"}, "")
+	var init initiateMultipartUploadResult
+	if err := xml.Unmarshal([]byte(wantStatus(t, resp, 200)), &init); err != nil {
+		t.Fatal(err)
+	}
+	resp = doSigned(t, e.srv.Client(), e.signer, "PUT",
+		e.url("/"+testBucket+"/composite?partNumber=1&uploadId="+init.UploadID), payload, nil, "")
+	wantStatus(t, resp, 200)
+	etag := resp.Header.Get("ETag")
+	if got := resp.Header.Get("x-amz-checksum-crc32"); got != partChecksum {
+		t.Fatalf("automatically computed part checksum = %q, want %q", got, partChecksum)
+	}
+
+	completeXML := `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>` + etag +
+		`</ETag><ChecksumCRC32>` + partChecksum + `</ChecksumCRC32></Part></CompleteMultipartUpload>`
+	resp = doSigned(t, e.srv.Client(), e.signer, "POST",
+		e.url("/"+testBucket+"/composite?uploadId="+init.UploadID), []byte(completeXML), nil, "")
+	body := wantStatus(t, resp, 200)
+	if !strings.Contains(body, "<ChecksumCRC32>"+compositeChecksum+"</ChecksumCRC32>") ||
+		!strings.Contains(body, "<ChecksumType>COMPOSITE</ChecksumType>") {
+		t.Fatalf("complete response: %s", body)
+	}
+}
+
+func TestMultipartAndVersionPagination(t *testing.T) {
+	e := newEnv(t, false, 0)
+	for _, key := range []string{"v/a", "v/b", "v/c"} {
+		wantStatus(t, e.put(t, key, []byte(key), nil), 200)
+	}
+	resp := doSigned(t, e.srv.Client(), e.signer, "GET",
+		e.url("/"+testBucket+"?versions&prefix=v%2F&max-keys=2"), nil, nil, "")
+	var versions listVersionsResult
+	if err := xml.Unmarshal([]byte(wantStatus(t, resp, 200)), &versions); err != nil {
+		t.Fatal(err)
+	}
+	if !versions.IsTruncated || versions.NextKeyMarker == "" || versions.NextVersionIDMarker != "null" {
+		t.Fatalf("versions page: %+v", versions)
+	}
+	resp = doSigned(t, e.srv.Client(), e.signer, "GET",
+		e.url("/"+testBucket+"?versions&prefix=v%2F&max-keys=2&key-marker="+url.QueryEscape(versions.NextKeyMarker)+"&version-id-marker=null"), nil, nil, "")
+	var versions2 listVersionsResult
+	if err := xml.Unmarshal([]byte(wantStatus(t, resp, 200)), &versions2); err != nil {
+		t.Fatal(err)
+	}
+	if versions2.IsTruncated || len(versions2.Versions) != 1 {
+		t.Fatalf("versions page 2: %+v", versions2)
+	}
+
+	resp = doSigned(t, e.srv.Client(), e.signer, "POST", e.url("/"+testBucket+"/parts?uploads"), nil, nil, "")
+	var init initiateMultipartUploadResult
+	xml.Unmarshal([]byte(wantStatus(t, resp, 200)), &init)
+	for n := 1; n <= 3; n++ {
+		resp = doSigned(t, e.srv.Client(), e.signer, "PUT",
+			e.url("/"+testBucket+"/parts?partNumber="+strconv.Itoa(n)+"&uploadId="+init.UploadID),
+			[]byte{byte(n)}, nil, "")
+		wantStatus(t, resp, 200)
+	}
+	resp = doSigned(t, e.srv.Client(), e.signer, "GET",
+		e.url("/"+testBucket+"/parts?uploadId="+init.UploadID+"&max-parts=2"), nil, nil, "")
+	var parts listPartsResult
+	xml.Unmarshal([]byte(wantStatus(t, resp, 200)), &parts)
+	if !parts.Truncated || parts.NextPartNumberMarker != 2 || len(parts.Parts) != 2 {
+		t.Fatalf("parts page: %+v", parts)
+	}
+	resp = doSigned(t, e.srv.Client(), e.signer, "GET",
+		e.url("/"+testBucket+"/parts?uploadId="+init.UploadID+"&max-parts=2&part-number-marker=2"), nil, nil, "")
+	parts = listPartsResult{}
+	xml.Unmarshal([]byte(wantStatus(t, resp, 200)), &parts)
+	if parts.Truncated || len(parts.Parts) != 1 || parts.Parts[0].PartNumber != 3 {
+		t.Fatalf("parts page 2: %+v", parts)
+	}
+}
+
+func TestListMultipartUploadsPagination(t *testing.T) {
+	e := newEnv(t, false, 0)
+	for _, key := range []string{"uploads/a", "uploads/a", "uploads/b", "uploads/c"} {
+		resp := doSigned(t, e.srv.Client(), e.signer, "POST",
+			e.url("/"+testBucket+"/"+key+"?uploads"), nil, nil, "")
+		wantStatus(t, resp, 200)
+	}
+	resp := doSigned(t, e.srv.Client(), e.signer, "GET",
+		e.url("/"+testBucket+"?uploads&prefix=uploads%2F&max-uploads=2"), nil, nil, "")
+	var page1 listMultipartUploadsResult
+	if err := xml.Unmarshal([]byte(wantStatus(t, resp, 200)), &page1); err != nil {
+		t.Fatal(err)
+	}
+	if !page1.IsTruncated || len(page1.Uploads) != 2 || page1.NextKeyMarker == "" || page1.NextUploadIDMarker == "" {
+		t.Fatalf("upload page 1: %+v", page1)
+	}
+	next := "?uploads&prefix=uploads%2F&max-uploads=2&key-marker=" +
+		url.QueryEscape(page1.NextKeyMarker) + "&upload-id-marker=" + url.QueryEscape(page1.NextUploadIDMarker)
+	resp = doSigned(t, e.srv.Client(), e.signer, "GET", e.url("/"+testBucket+next), nil, nil, "")
+	var page2 listMultipartUploadsResult
+	if err := xml.Unmarshal([]byte(wantStatus(t, resp, 200)), &page2); err != nil {
+		t.Fatal(err)
+	}
+	if page2.IsTruncated || len(page2.Uploads) != 2 ||
+		page2.Uploads[0].Key != "uploads/b" || page2.Uploads[1].Key != "uploads/c" {
+		t.Fatalf("upload page 2: %+v", page2)
+	}
+}
+
+func TestListEdgeCases(t *testing.T) {
+	e := newEnv(t, false, 0)
+	wantStatus(t, e.put(t, "one", []byte("1"), nil), 200)
+	resp := doSigned(t, e.srv.Client(), e.signer, "GET",
+		e.url("/"+testBucket+"?list-type=2&max-keys=0"), nil, nil, "")
+	var zero listBucketResultV2
+	xml.Unmarshal([]byte(wantStatus(t, resp, 200)), &zero)
+	if zero.IsTruncated || zero.NextContinuationToken != "" || zero.KeyCount != 0 {
+		t.Fatalf("max-keys=0 response: %+v", zero)
+	}
+	resp = doSigned(t, e.srv.Client(), e.signer, "GET",
+		e.url("/"+testBucket+"?list-type=2&continuation-token=not-base64!"), nil, nil, "")
+	wantStatus(t, resp, 400)
+}
+
+func TestUnsupportedWritesDoNotPretendToPersist(t *testing.T) {
+	e := newEnv(t, false, 0)
+	wantStatus(t, e.put(t, "tagged", []byte("original"), nil), 200)
+	resp := doSigned(t, e.srv.Client(), e.signer, "PUT",
+		e.url("/"+testBucket+"/tagged?tagging"), []byte(`<Tagging/>`), nil, "")
+	wantStatus(t, resp, 501)
+	resp = doSigned(t, e.srv.Client(), e.signer, "GET", e.url("/"+testBucket+"/tagged"), nil, nil, "")
+	if body := wantStatus(t, resp, 200); body != "original" {
+		t.Fatalf("object changed by unsupported tagging request: %q", body)
+	}
+	resp = doSigned(t, e.srv.Client(), e.signer, "PUT",
+		e.url("/"+testBucket+"?lifecycle"), []byte(`<LifecycleConfiguration/>`), nil, "")
+	wantStatus(t, resp, 501)
+	resp = doSigned(t, e.srv.Client(), e.signer, "DELETE",
+		e.url("/"+testBucket+"?lifecycle"), nil, nil, "")
+	wantStatus(t, resp, 501)
+	resp = doSigned(t, e.srv.Client(), e.signer, "DELETE",
+		e.url("/"+testBucket+"/tagged?tagging"), nil, nil, "")
+	wantStatus(t, resp, 501)
+	resp = doSigned(t, e.srv.Client(), e.signer, "GET",
+		e.url("/"+testBucket+"?notification"), nil, nil, "")
+	wantStatus(t, resp, 501)
+}
+
+func TestBatchDeleteDoesNotDeleteUnknownVersion(t *testing.T) {
+	e := newEnv(t, false, 0)
+	wantStatus(t, e.put(t, "versioned", []byte("keep"), nil), 200)
+	delXML := `<Delete><Object><Key>versioned</Key><VersionId>bogus</VersionId></Object></Delete>`
+	sum := md5.Sum([]byte(delXML))
+	resp := doSigned(t, e.srv.Client(), e.signer, "POST", e.url("/"+testBucket+"?delete"), []byte(delXML),
+		map[string]string{"Content-MD5": base64.StdEncoding.EncodeToString(sum[:])}, "")
+	body := wantStatus(t, resp, 200)
+	if !strings.Contains(body, "<Code>NoSuchVersion</Code>") {
+		t.Fatalf("delete response: %s", body)
+	}
+	resp = doSigned(t, e.srv.Client(), e.signer, "GET", e.url("/"+testBucket+"/versioned"), nil, nil, "")
+	if body := wantStatus(t, resp, 200); body != "keep" {
+		t.Fatalf("current object was deleted: %q", body)
+	}
+}
+
+func TestObjectMetadataRoundTripAndCopy(t *testing.T) {
+	e := newEnv(t, false, 0)
+	headers := map[string]string{
+		"Content-Type": "text/plain", "Cache-Control": "max-age=60",
+		"Content-Disposition": "attachment", "x-amz-meta-color": "blue",
+	}
+	wantStatus(t, e.put(t, "meta-src", []byte("metadata"), headers), 200)
+	resp := doSigned(t, e.srv.Client(), e.signer, "PUT", e.url("/"+testBucket+"/meta-dst"), nil,
+		map[string]string{"x-amz-copy-source": "/" + testBucket + "/meta-src"}, "")
+	wantStatus(t, resp, 200)
+	resp = doSigned(t, e.srv.Client(), e.signer, "HEAD", e.url("/"+testBucket+"/meta-dst"), nil, nil, "")
+	wantStatus(t, resp, 200)
+	for name, want := range map[string]string{
+		"Content-Type": "text/plain", "Cache-Control": "max-age=60",
+		"Content-Disposition": "attachment", "x-amz-meta-color": "blue",
+	} {
+		if got := resp.Header.Get(name); got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
 		}
 	}
 }

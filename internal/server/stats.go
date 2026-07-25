@@ -248,7 +248,10 @@ func (s *Server) buildStatsPage() ([]byte, error) {
 		})
 	}
 	if up := s.store.UploadsInProgress(); up > 0 {
-		page.Tiles = append(page.Tiles, statTile{Label: "uploads in flight", Value: fmt.Sprintf("%d", up), Sub: "multipart"})
+		page.Tiles = append(page.Tiles, statTile{
+			Label: "uploads in flight", Value: fmt.Sprintf("%d", up),
+			Sub: humanBytes(st.MultipartBytes) + " multipart data",
+		})
 	}
 	if blocked := s.metrics.immutableDenied.Load() + s.metrics.quotaDenied.Load(); blocked > 0 {
 		sub := ""
@@ -283,7 +286,7 @@ func (s *Server) buildStatsPage() ([]byte, error) {
 	}
 
 	if st.MaxSize > 0 {
-		used := st.LiveBytes + st.TrashBytes
+		used := st.LiveBytes + st.TrashBytes + st.MultipartBytes
 		pct := float64(used) / float64(st.MaxSize) * 100
 		cls, word := "ok", "healthy"
 		if pct >= 90 {
@@ -384,7 +387,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter) {
 		fmt.Sprintf("picos3_bytes_sent_total %d", s.metrics.bytesOut.Load()))
 	emit("picos3_store_bytes", "Bytes held by the store.", "gauge",
 		fmt.Sprintf(`picos3_store_bytes{state="live"} %d`, st.LiveBytes),
-		fmt.Sprintf(`picos3_store_bytes{state="trash"} %d`, st.TrashBytes))
+		fmt.Sprintf(`picos3_store_bytes{state="trash"} %d`, st.TrashBytes),
+		fmt.Sprintf(`picos3_store_bytes{state="multipart"} %d`, st.MultipartBytes))
 	emit("picos3_store_objects", "Live objects in the store.", "gauge",
 		fmt.Sprintf("picos3_store_objects %d", st.LiveObjects))
 	emit("picos3_store_trash_versions", "Soft-deleted versions awaiting purge.", "gauge",

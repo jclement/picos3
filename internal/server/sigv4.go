@@ -99,7 +99,7 @@ func (s *Server) verifyHeaderAuth(r *http.Request) (*authInfo, *apiError) {
 	}
 	gotSig := fields["Signature"]
 	signedHeaders := strings.Split(strings.ToLower(fields["SignedHeaders"]), ";")
-	if gotSig == "" || len(signedHeaders) == 0 {
+	if gotSig == "" || !validSignedHeaders(signedHeaders) {
 		return nil, errAuthMalformed("missing Signature or SignedHeaders")
 	}
 
@@ -117,6 +117,9 @@ func (s *Server) verifyHeaderAuth(r *http.Request) (*authInfo, *apiError) {
 	if payloadHash == "" {
 		return nil, &apiError{Code: "InvalidRequest", Status: http.StatusBadRequest,
 			Message: "Missing required header for this request: x-amz-content-sha256"}
+	}
+	if !validPayloadHash(payloadHash) {
+		return nil, &apiError{Code: "InvalidRequest", Status: http.StatusBadRequest, Message: "invalid x-amz-content-sha256"}
 	}
 
 	canonicalRequest := strings.Join([]string{
@@ -175,9 +178,15 @@ func (s *Server) verifyPresigned(r *http.Request) (*authInfo, *apiError) {
 	}
 
 	signedHeaders := strings.Split(strings.ToLower(q.Get("X-Amz-SignedHeaders")), ";")
+	if !validSignedHeaders(signedHeaders) {
+		return nil, errAuthMalformed("missing or invalid X-Amz-SignedHeaders")
+	}
 	payloadHash := q.Get("X-Amz-Content-Sha256")
 	if payloadHash == "" {
 		payloadHash = unsignedPayload
+	}
+	if !validPayloadHash(payloadHash) {
+		return nil, errAuthMalformed("invalid X-Amz-Content-Sha256")
 	}
 	canonicalRequest := strings.Join([]string{
 		r.Method,
@@ -194,7 +203,37 @@ func (s *Server) verifyPresigned(r *http.Request) (*authInfo, *apiError) {
 		s.log.Debug("presigned signature mismatch", "canonicalRequest", canonicalRequest)
 		return nil, errSignatureMismatch()
 	}
-	return &authInfo{payloadHash: unsignedPayload, readOnly: readOnly}, nil
+	return &authInfo{payloadHash: payloadHash, readOnly: readOnly}, nil
+}
+
+func validSignedHeaders(names []string) bool {
+	if len(names) == 0 {
+		return false
+	}
+	foundHost := false
+	last := ""
+	for _, name := range names {
+		if name == "" || (last != "" && name <= last) {
+			return false
+		}
+		if name == "host" {
+			foundHost = true
+		}
+		last = name
+	}
+	return foundHost
+}
+
+func validPayloadHash(value string) bool {
+	switch value {
+	case unsignedPayload, streamingSigned, streamingSignedTrailer, streamingUnsignedTrailer:
+		return true
+	}
+	if len(value) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
 }
 
 // resolveCredential maps an access key ID to its secret, distinguishing the

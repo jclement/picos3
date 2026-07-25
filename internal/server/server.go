@@ -2,7 +2,9 @@
 package server
 
 import (
+	"crypto/md5"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
@@ -58,16 +60,24 @@ func New(cfg Config, st *store.Store, log *slog.Logger) *Server {
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
-	bytes  int64
+	status      int
+	bytes       int64
+	wroteHeader bool
 }
 
 func (sr *statusRecorder) WriteHeader(code int) {
+	if sr.wroteHeader {
+		return
+	}
+	sr.wroteHeader = true
 	sr.status = code
 	sr.ResponseWriter.WriteHeader(code)
 }
 
 func (sr *statusRecorder) Write(p []byte) (int, error) {
+	if !sr.wroteHeader {
+		sr.WriteHeader(http.StatusOK)
+	}
 	n, err := sr.ResponseWriter.Write(p)
 	sr.bytes += int64(n)
 	return n, err
@@ -95,7 +105,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	// request means the path is an object key, which must win).
 	if !s.isVirtualHost(r) {
 		switch {
-		case r.URL.Path == "/healthz" && s.cfg.Bucket != "healthz":
+		case r.URL.Path == "/healthz" && s.cfg.Bucket != "healthz" &&
+			(r.Method == http.MethodGet || r.Method == http.MethodHead):
 			w.Header().Set("Content-Type", "text/plain")
 			io.WriteString(w, "ok\n")
 			return
@@ -173,6 +184,10 @@ func (s *Server) writeXML(w http.ResponseWriter, status int, v any) {
 }
 
 func (s *Server) writeError(w http.ResponseWriter, r *http.Request, e *apiError) {
+	if e.Cause != nil {
+		s.log.Error("request failed", "method", r.Method, "path", r.URL.Path,
+			"code", e.Code, "err", e.Cause)
+	}
 	switch e.Code {
 	case "ObjectImmutable":
 		s.metrics.immutableDenied.Add(1)
@@ -188,6 +203,7 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, e *apiError)
 
 func mapErr(err error) *apiError {
 	var bce badChecksumError
+	var sce store.ChecksumError
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		return errNoSuchKey()
@@ -209,18 +225,31 @@ func mapErr(err error) *apiError {
 		return &apiError{Code: "NoSuchUpload", Status: http.StatusNotFound, Message: "The specified multipart upload does not exist."}
 	case errors.Is(err, store.ErrInvalidPart):
 		return &apiError{Code: "InvalidPart", Status: http.StatusBadRequest, Message: "One or more of the specified parts could not be found or did not match."}
+	case errors.Is(err, store.ErrInvalidPartOrder):
+		return &apiError{Code: "InvalidPartOrder", Status: http.StatusBadRequest, Message: "The list of parts was not in ascending order."}
+	case errors.Is(err, store.ErrEntityTooSmall):
+		return &apiError{Code: "EntityTooSmall", Status: http.StatusBadRequest, Message: "Your proposed upload is smaller than the minimum allowed object size."}
+	case errors.Is(err, store.ErrPrecondition):
+		return &apiError{Code: "PreconditionFailed", Status: http.StatusPreconditionFailed, Message: "At least one of the pre-conditions you specified did not hold"}
 	case errors.Is(err, errSHA256Mismatch):
 		return &apiError{Code: "XAmzContentSHA256Mismatch", Status: http.StatusBadRequest, Message: err.Error()}
 	case errors.Is(err, errChunkSignature):
 		return errSignatureMismatch()
+	case errors.Is(err, errMalformedChunked):
+		return &apiError{Code: "InvalidRequest", Status: http.StatusBadRequest, Message: err.Error()}
 	case errors.As(err, &bce):
+		return &apiError{Code: "BadDigest", Status: http.StatusBadRequest, Message: err.Error()}
+	case errors.As(err, &sce):
 		return &apiError{Code: "BadDigest", Status: http.StatusBadRequest, Message: err.Error()}
 	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 		// A full disk is not retryable the way a 500 is.
 		return &apiError{Code: "InsufficientStorage", Status: http.StatusInsufficientStorage,
 			Message: "The storage volume is full."}
 	default:
-		return &apiError{Code: "InternalError", Status: http.StatusInternalServerError, Message: err.Error()}
+		// Do not expose host paths or other implementation details in an S3
+		// response.
+		return &apiError{Code: "InternalError", Status: http.StatusInternalServerError,
+			Message: "We encountered an internal error. Please try again.", Cause: err}
 	}
 }
 
@@ -243,24 +272,28 @@ func (s *Server) bucketOp(w http.ResponseWriter, r *http.Request, auth *authInfo
 	case http.MethodGet:
 		s.bucketGet(w, r, q)
 	case http.MethodPut:
+		if apiErr := unsupportedWriteHeaders(r.Header); apiErr != nil {
+			io.Copy(io.Discard, requestBody(r, auth))
+			s.writeError(w, r, apiErr)
+			return
+		}
 		switch {
 		case q.Has("versioning"):
-			body, _ := io.ReadAll(io.LimitReader(requestBody(r, auth), maxXMLBody))
-			if strings.Contains(string(body), "Enabled") {
-				s.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "picos3 does not support versioning"})
-				return
-			}
-			w.WriteHeader(http.StatusOK)
+			io.Copy(io.Discard, requestBody(r, auth))
+			s.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "picos3 does not support bucket versioning"})
 		case q.Has("acl"), q.Has("tagging"), q.Has("lifecycle"), q.Has("cors"):
-			io.Copy(io.Discard, requestBody(r, auth)) // accepted and ignored
-			w.WriteHeader(http.StatusOK)
+			io.Copy(io.Discard, requestBody(r, auth))
+			s.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "this bucket configuration is not supported"})
+		case unsupportedCreateBucketQuery(q):
+			io.Copy(io.Discard, requestBody(r, auth))
+			s.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "this bucket operation is not supported"})
 		default: // CreateBucket for our bucket: idempotent success
 			w.Header().Set("Location", "/"+s.cfg.Bucket)
 			w.WriteHeader(http.StatusOK)
 		}
 	case http.MethodDelete:
 		if q.Has("tagging") || q.Has("cors") || q.Has("lifecycle") {
-			w.WriteHeader(http.StatusNoContent)
+			s.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "this bucket configuration is not supported"})
 			return
 		}
 		s.writeError(w, r, errAccessDenied("picos3 serves exactly one bucket; it cannot be deleted"))
@@ -273,6 +306,27 @@ func (s *Server) bucketOp(w http.ResponseWriter, r *http.Request, auth *authInfo
 	default:
 		s.writeError(w, r, &apiError{Code: "MethodNotAllowed", Status: http.StatusMethodNotAllowed, Message: "method not allowed"})
 	}
+}
+
+func unsupportedCreateBucketQuery(q url.Values) bool {
+	for key := range q {
+		if key == "x-id" || isPresignQuery(key) {
+			continue
+		}
+		return true
+	}
+	xID := q.Get("x-id")
+	return xID != "" && xID != "CreateBucket"
+}
+
+func isPresignQuery(key string) bool {
+	switch key {
+	case "X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date", "X-Amz-Expires",
+		"X-Amz-SignedHeaders", "X-Amz-Signature", "X-Amz-Security-Token",
+		"X-Amz-Content-Sha256":
+		return true
+	}
+	return false
 }
 
 func (s *Server) bucketGet(w http.ResponseWriter, r *http.Request, q url.Values) {
@@ -315,8 +369,32 @@ func (s *Server) bucketGet(w http.ResponseWriter, r *http.Request, q url.Values)
 	case q.Get("list-type") == "2":
 		s.listObjectsV2(w, r, q)
 	default:
-		s.listObjectsV1(w, r, q)
+		if unknownBucketQuery(q) {
+			s.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "this bucket operation is not supported"})
+		} else {
+			s.listObjectsV1(w, r, q)
+		}
 	}
+}
+
+func unknownBucketQuery(q url.Values) bool {
+	allowed := map[string]bool{
+		"prefix": true, "delimiter": true, "marker": true, "max-keys": true,
+		"encoding-type": true, "fetch-owner": true, "x-id": true,
+		"X-Amz-Algorithm": true, "X-Amz-Credential": true,
+		"X-Amz-Date": true, "X-Amz-Expires": true,
+		"X-Amz-SignedHeaders": true, "X-Amz-Signature": true,
+		"X-Amz-Security-Token": true, "X-Amz-Content-Sha256": true,
+	}
+	for key := range q {
+		if !allowed[key] {
+			return true
+		}
+	}
+	if xID := q.Get("x-id"); xID != "" && xID != "ListObjects" && xID != "ListObjectsV2" {
+		return true
+	}
+	return false
 }
 
 func (s *Server) writeACL(w http.ResponseWriter) {
@@ -352,6 +430,9 @@ type listEntry struct {
 // listCommon walks objects after `after` under `prefix`, groups by delimiter,
 // and truncates to maxKeys entries. nextAfter is the raw key to resume from.
 func (s *Server) listCommon(prefix, delimiter, after string, maxKeys int) (entries []listEntry, truncated bool, nextAfter string, err error) {
+	if maxKeys == 0 {
+		return nil, false, "", nil
+	}
 	metas, err := s.store.List(prefix, after)
 	if err != nil {
 		return nil, false, "", err
@@ -387,13 +468,14 @@ func (s *Server) listCommon(prefix, delimiter, after string, maxKeys int) (entri
 	return entries, false, "", nil
 }
 
-func parseMaxKeys(q url.Values) int {
+func parseMaxKeys(q url.Values) (int, *apiError) {
 	if v := q.Get("max-keys"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 1000 {
-			return n
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return min(n, 1000), nil
 		}
+		return 0, &apiError{Code: "InvalidArgument", Status: http.StatusBadRequest, Message: "max-keys must be a non-negative integer"}
 	}
-	return 1000
+	return 1000, nil
 }
 
 func encodeToken(key string) string {
@@ -410,10 +492,18 @@ func decodeToken(tok string) string {
 
 func (s *Server) listObjectsV2(w http.ResponseWriter, r *http.Request, q url.Values) {
 	prefix, delimiter := q.Get("prefix"), q.Get("delimiter")
-	maxKeys := parseMaxKeys(q)
+	maxKeys, apiErr := parseMaxKeys(q)
+	if apiErr != nil {
+		s.writeError(w, r, apiErr)
+		return
+	}
 	after := q.Get("start-after")
 	if tok := q.Get("continuation-token"); tok != "" {
 		after = decodeToken(tok)
+		if after == "" && tok != encodeToken("") {
+			s.writeError(w, r, &apiError{Code: "InvalidArgument", Status: http.StatusBadRequest, Message: "invalid continuation-token"})
+			return
+		}
 	}
 	entries, truncated, nextAfter, err := s.listCommon(prefix, delimiter, after, maxKeys)
 	if err != nil {
@@ -456,7 +546,11 @@ func (s *Server) listObjectsV2(w http.ResponseWriter, r *http.Request, q url.Val
 
 func (s *Server) listObjectsV1(w http.ResponseWriter, r *http.Request, q url.Values) {
 	prefix, delimiter, marker := q.Get("prefix"), q.Get("delimiter"), q.Get("marker")
-	maxKeys := parseMaxKeys(q)
+	maxKeys, apiErr := parseMaxKeys(q)
+	if apiErr != nil {
+		s.writeError(w, r, apiErr)
+		return
+	}
 	entries, truncated, nextAfter, err := s.listCommon(prefix, delimiter, marker, maxKeys)
 	if err != nil {
 		s.writeError(w, r, mapErr(err))
@@ -494,24 +588,51 @@ func (s *Server) listObjectsV1(w http.ResponseWriter, r *http.Request, q url.Val
 }
 
 func (s *Server) listVersions(w http.ResponseWriter, r *http.Request, q url.Values) {
-	prefix := q.Get("prefix")
-	maxKeys := parseMaxKeys(q)
-	entries, truncated, _, err := s.listCommon(prefix, "", q.Get("key-marker"), maxKeys)
+	prefix, delimiter := q.Get("prefix"), q.Get("delimiter")
+	maxKeys, apiErr := parseMaxKeys(q)
+	if apiErr != nil {
+		s.writeError(w, r, apiErr)
+		return
+	}
+	if q.Get("version-id-marker") != "" && q.Get("key-marker") == "" {
+		s.writeError(w, r, &apiError{Code: "InvalidArgument", Status: http.StatusBadRequest, Message: "version-id-marker cannot be specified without key-marker"})
+		return
+	}
+	entries, truncated, nextAfter, err := s.listCommon(prefix, delimiter, q.Get("key-marker"), maxKeys)
 	if err != nil {
 		s.writeError(w, r, mapErr(err))
 		return
 	}
+	urlEnc := q.Get("encoding-type") == "url"
+	enc := func(v string) string {
+		if urlEnc {
+			return uriEncode(v, false)
+		}
+		return v
+	}
 	res := listVersionsResult{
-		Xmlns: s3NS, Name: s.cfg.Bucket, Prefix: prefix,
-		KeyMarker: q.Get("key-marker"), MaxKeys: maxKeys, IsTruncated: truncated,
+		Xmlns: s3NS, Name: s.cfg.Bucket, Prefix: enc(prefix),
+		KeyMarker: enc(q.Get("key-marker")), VersionIDMarker: q.Get("version-id-marker"),
+		Delimiter: enc(delimiter), MaxKeys: maxKeys, IsTruncated: truncated,
+	}
+	if urlEnc {
+		res.EncodingType = "url"
 	}
 	for _, e := range entries {
+		if e.isPrefix {
+			res.CommonPrefixes = append(res.CommonPrefixes, commonPrefix{Prefix: enc(e.key)})
+			continue
+		}
 		res.Versions = append(res.Versions, versionEntry{
-			Key: e.key, VersionID: "null", IsLatest: true,
+			Key: enc(e.key), VersionID: "null", IsLatest: true,
 			LastModified: iso8601(e.meta.ModTime), ETag: store.FormatETag(e.meta.ETag),
 			Size: e.meta.Size, StorageClass: "STANDARD",
 			Owner: owner{ID: "picos3", DisplayName: "picos3"},
 		})
+	}
+	if truncated {
+		res.NextKeyMarker = enc(nextAfter)
+		res.NextVersionIDMarker = "null"
 	}
 	s.writeXML(w, http.StatusOK, res)
 }
@@ -524,27 +645,47 @@ func (s *Server) objectOp(w http.ResponseWriter, r *http.Request, auth *authInfo
 	case http.MethodGet, http.MethodHead:
 		switch {
 		case q.Has("uploadId"):
-			s.listParts(w, r, q)
+			s.listParts(w, r, q, key)
 		case q.Has("acl"):
+			if _, err := s.store.Stat(key); err != nil {
+				s.writeError(w, r, mapErr(err))
+				return
+			}
 			s.writeACL(w)
 		case q.Has("tagging"):
+			if _, err := s.store.Stat(key); err != nil {
+				s.writeError(w, r, mapErr(err))
+				return
+			}
 			s.writeXML(w, http.StatusOK, struct {
 				XMLName xml.Name `xml:"Tagging"`
 				Xmlns   string   `xml:"xmlns,attr"`
 				TagSet  struct{} `xml:"TagSet"`
 			}{Xmlns: s3NS})
+		case q.Has("partNumber"):
+			s.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "GetObject partNumber is not supported"})
+		case unknownObjectQuery(q, "GetObject", "HeadObject", "versionId", "response-content-type", "response-content-disposition", "response-cache-control", "response-content-language", "response-content-encoding", "response-expires"):
+			s.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "this object operation is not supported"})
 		default:
 			s.getObject(w, r, q, key)
 		}
 	case http.MethodPut:
+		if apiErr := unsupportedWriteHeaders(r.Header); apiErr != nil {
+			io.Copy(io.Discard, requestBody(r, auth))
+			s.writeError(w, r, apiErr)
+			return
+		}
 		switch {
 		case q.Has("uploadId") && q.Has("partNumber"):
 			s.putPart(w, r, auth, q, key)
 		case q.Has("acl"), q.Has("tagging"):
 			io.Copy(io.Discard, requestBody(r, auth))
-			w.WriteHeader(http.StatusOK)
+			s.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "object ACLs and tags are not supported"})
 		case r.Header.Get("x-amz-copy-source") != "":
 			s.copyObject(w, r, key)
+		case unknownObjectQuery(q, "PutObject"):
+			io.Copy(io.Discard, requestBody(r, auth))
+			s.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "this object operation is not supported"})
 		default:
 			s.putObject(w, r, auth, key)
 		}
@@ -560,19 +701,67 @@ func (s *Server) objectOp(w http.ResponseWriter, r *http.Request, auth *authInfo
 	case http.MethodDelete:
 		switch {
 		case q.Has("uploadId"):
-			if err := s.store.AbortMultipart(q.Get("uploadId")); err != nil {
+			if err := s.store.AbortMultipartForKey(q.Get("uploadId"), key); err != nil {
 				s.writeError(w, r, mapErr(err))
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
 		case q.Has("tagging"):
-			w.WriteHeader(http.StatusNoContent)
+			s.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "object tags are not supported"})
+		case unknownObjectQuery(q, "DeleteObject", "versionId"):
+			s.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "this object operation is not supported"})
 		default:
 			s.deleteObject(w, r, q, key)
 		}
 	default:
 		s.writeError(w, r, &apiError{Code: "MethodNotAllowed", Status: http.StatusMethodNotAllowed, Message: "method not allowed"})
 	}
+}
+
+func unknownObjectQuery(q url.Values, xIDs ...string) bool {
+	allowed := map[string]bool{
+		"x-id":            true,
+		"X-Amz-Algorithm": true, "X-Amz-Credential": true,
+		"X-Amz-Date": true, "X-Amz-Expires": true,
+		"X-Amz-SignedHeaders": true, "X-Amz-Signature": true,
+		"X-Amz-Security-Token": true, "X-Amz-Content-Sha256": true,
+	}
+	allowedXID := map[string]bool{"": true}
+	for _, value := range xIDs {
+		if strings.HasPrefix(value, "response-") || value == "versionId" {
+			allowed[value] = true
+		} else {
+			allowedXID[value] = true
+		}
+	}
+	for key := range q {
+		if !allowed[key] {
+			return true
+		}
+	}
+	return !allowedXID[q.Get("x-id")]
+}
+
+func unsupportedWriteHeaders(h http.Header) *apiError {
+	if acl := h.Get("x-amz-acl"); acl != "" && acl != "private" && acl != "bucket-owner-full-control" {
+		return &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "the requested ACL is not supported"}
+	}
+	if class := h.Get("x-amz-storage-class"); class != "" && class != "STANDARD" {
+		return &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "only STANDARD storage class is supported"}
+	}
+	for name := range h {
+		lower := strings.ToLower(name)
+		switch {
+		case lower == "x-amz-tagging",
+			lower == "x-amz-tagging-directive",
+			lower == "x-amz-website-redirect-location",
+			strings.HasPrefix(lower, "x-amz-grant-"),
+			strings.HasPrefix(lower, "x-amz-object-lock-"),
+			strings.HasPrefix(lower, "x-amz-server-side-encryption"):
+			return &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "the requested S3 object feature is not supported"}
+		}
+	}
+	return nil
 }
 
 func (s *Server) getObject(w http.ResponseWriter, r *http.Request, q url.Values, key string) {
@@ -594,6 +783,17 @@ func (s *Server) getObject(w http.ResponseWriter, r *http.Request, q url.Values,
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("ETag", store.FormatETag(meta.ETag))
 	w.Header().Set("Accept-Ranges", "bytes")
+	for name, value := range meta.Headers {
+		w.Header().Set(name, value)
+	}
+	if strings.EqualFold(r.Header.Get("x-amz-checksum-mode"), "ENABLED") {
+		for algo, value := range meta.Checksums {
+			w.Header().Set("x-amz-checksum-"+algo, value)
+		}
+		if meta.ChecksumType != "" {
+			w.Header().Set("x-amz-checksum-type", meta.ChecksumType)
+		}
+	}
 	for param, header := range map[string]string{
 		"response-content-disposition": "Content-Disposition",
 		"response-cache-control":       "Cache-Control",
@@ -612,15 +812,16 @@ func (s *Server) getObject(w http.ResponseWriter, r *http.Request, q url.Values,
 
 func (s *Server) putObject(w http.ResponseWriter, r *http.Request, auth *authInfo, key string) {
 	existing, _ := s.store.Stat(key)
-	if r.Header.Get("If-None-Match") == "*" && existing != nil {
-		s.writeError(w, r, &apiError{Code: "PreconditionFailed", Status: http.StatusPreconditionFailed, Message: "At least one of the pre-conditions you specified did not hold"})
-		return
-	}
-	if im := r.Header.Get("If-Match"); im != "" {
-		if existing == nil || strings.Trim(im, "\"") != existing.ETag {
-			s.writeError(w, r, &apiError{Code: "PreconditionFailed", Status: http.StatusPreconditionFailed, Message: "At least one of the pre-conditions you specified did not hold"})
+	cond := store.PutCondition{}
+	if inm := r.Header.Get("If-None-Match"); inm != "" {
+		if inm != "*" {
+			s.writeError(w, r, &apiError{Code: "InvalidArgument", Status: http.StatusBadRequest, Message: "If-None-Match for PutObject must be *"})
 			return
 		}
+		cond.IfNoneMatch = true
+	}
+	if im := r.Header.Get("If-Match"); im != "" {
+		cond.IfMatch = im
 	}
 
 	contentType := r.Header.Get("Content-Type")
@@ -642,37 +843,49 @@ func (s *Server) putObject(w http.ResponseWriter, r *http.Request, auth *authInf
 		if existing != nil {
 			oldSize = existing.Size
 		}
-		if dl := declaredLength(r, auth); dl > 0 && s.store.Used()-oldSize+dl > max {
+		if dl := declaredLength(r, auth); dl > 0 && s.store.TotalUsed()-oldSize+dl > max {
 			s.writeError(w, r, mapErr(store.ErrQuota))
 			return
 		}
 	}
 
-	meta, err := s.store.Put(key, contentType, requestBody(r, auth), expectedMD5)
+	body := requestBody(r, auth)
+	meta, err := s.store.PutConditional(key, contentType, body, expectedMD5, body.Checksums(), objectHeaders(r.Header), cond)
 	if err != nil {
 		s.writeError(w, r, mapErr(err))
 		return
 	}
 	w.Header().Set("ETag", store.FormatETag(meta.ETag))
+	writeChecksumHeaders(w.Header(), meta.Checksums)
 	w.WriteHeader(http.StatusOK)
 }
 
 // parseCopySource resolves an x-amz-copy-source header to (bucket, key).
-func parseCopySource(v string) (string, string, error) {
-	v, _, _ = strings.Cut(v, "?") // drop ?versionId=...
+func parseCopySource(v string) (string, string, string, error) {
+	v, rawQuery, _ := strings.Cut(v, "?")
+	versionID := ""
+	if rawQuery != "" {
+		if q, err := url.ParseQuery(rawQuery); err == nil {
+			versionID = q.Get("versionId")
+		}
+	}
 	if dec, err := url.PathUnescape(v); err == nil {
 		v = dec
 	}
 	v = strings.TrimPrefix(v, "/")
 	bucket, key, ok := strings.Cut(v, "/")
 	if !ok || key == "" {
-		return "", "", errors.New("invalid x-amz-copy-source")
+		return "", "", "", errors.New("invalid x-amz-copy-source")
 	}
-	return bucket, key, nil
+	return bucket, key, versionID, nil
 }
 
 func (s *Server) copyObject(w http.ResponseWriter, r *http.Request, dstKey string) {
-	srcBucket, srcKey, err := parseCopySource(r.Header.Get("x-amz-copy-source"))
+	if r.Header.Get("x-amz-checksum-algorithm") != "" {
+		s.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "selecting a new checksum during CopyObject is not supported"})
+		return
+	}
+	srcBucket, srcKey, versionID, err := parseCopySource(r.Header.Get("x-amz-copy-source"))
 	if err != nil {
 		s.writeError(w, r, &apiError{Code: "InvalidArgument", Status: http.StatusBadRequest, Message: err.Error()})
 		return
@@ -681,24 +894,48 @@ func (s *Server) copyObject(w http.ResponseWriter, r *http.Request, dstKey strin
 		s.writeError(w, r, &apiError{Code: "NoSuchBucket", Status: http.StatusNotFound, Message: "The specified bucket does not exist."})
 		return
 	}
+	if versionID != "" && versionID != "null" {
+		s.writeError(w, r, &apiError{Code: "NoSuchVersion", Status: http.StatusNotFound, Message: "The specified version does not exist."})
+		return
+	}
 	srcMeta, f, err := s.store.Open(srcKey)
 	if err != nil {
 		s.writeError(w, r, mapErr(err))
 		return
 	}
 	defer f.Close()
-	contentType := srcMeta.ContentType
-	if strings.EqualFold(r.Header.Get("x-amz-metadata-directive"), "REPLACE") && r.Header.Get("Content-Type") != "" {
-		contentType = r.Header.Get("Content-Type")
+	if match := r.Header.Get("x-amz-copy-source-if-match"); match != "" && strings.Trim(match, "\"") != srcMeta.ETag {
+		s.writeError(w, r, mapErr(store.ErrPrecondition))
+		return
 	}
-	meta, err := s.store.Put(dstKey, contentType, f, nil)
+	if none := r.Header.Get("x-amz-copy-source-if-none-match"); none == "*" || (none != "" && strings.Trim(none, "\"") == srcMeta.ETag) {
+		s.writeError(w, r, mapErr(store.ErrPrecondition))
+		return
+	}
+	contentType := srcMeta.ContentType
+	headers := cloneHeaderMap(srcMeta.Headers)
+	directive := strings.ToUpper(r.Header.Get("x-amz-metadata-directive"))
+	if directive != "" && directive != "COPY" && directive != "REPLACE" {
+		s.writeError(w, r, &apiError{Code: "InvalidArgument", Status: http.StatusBadRequest, Message: "invalid x-amz-metadata-directive"})
+		return
+	}
+	if directive == "REPLACE" {
+		contentType = r.Header.Get("Content-Type")
+		if contentType == "" {
+			contentType = "application/octet-stream"
+		}
+		headers = objectHeaders(r.Header)
+	}
+	meta, err := s.store.PutConditionalWithChecksumType(dstKey, contentType, f, nil, srcMeta.Checksums, srcMeta.ChecksumType, headers, store.PutCondition{})
 	if err != nil {
 		s.writeError(w, r, mapErr(err))
 		return
 	}
-	s.writeXML(w, http.StatusOK, copyObjectResult{
+	res := copyObjectResult{
 		Xmlns: s3NS, ETag: store.FormatETag(meta.ETag), LastModified: iso8601(meta.ModTime),
-	})
+	}
+	setCopyChecksumFields(&res, meta.Checksums)
+	s.writeXML(w, http.StatusOK, res)
 }
 
 func (s *Server) deleteObject(w http.ResponseWriter, r *http.Request, q url.Values, key string) {
@@ -719,18 +956,30 @@ func (s *Server) batchDelete(w http.ResponseWriter, r *http.Request, auth *authI
 		s.writeError(w, r, mapErr(err))
 		return
 	}
+	if apiErr := validateContentMD5(body, r.Header.Get("Content-MD5"), true); apiErr != nil {
+		s.writeError(w, r, apiErr)
+		return
+	}
 	var req deleteRequest
-	if err := xml.Unmarshal(body, &req); err != nil {
+	if err := xml.Unmarshal(body, &req); err != nil || req.XMLName.Local != "Delete" || len(req.Objects) == 0 {
 		s.writeError(w, r, &apiError{Code: "MalformedXML", Status: http.StatusBadRequest, Message: "The XML you provided was not well-formed"})
 		return
 	}
 	res := deleteResult{Xmlns: s3NS}
+	if len(req.Objects) > 1000 {
+		s.writeError(w, r, &apiError{Code: "InvalidRequest", Status: http.StatusBadRequest, Message: "DeleteObjects supports at most 1000 objects per request"})
+		return
+	}
 	for _, obj := range req.Objects {
+		if obj.VersionID != "" && obj.VersionID != "null" {
+			res.Errors = append(res.Errors, deleteErrEntry{Key: obj.Key, VersionID: obj.VersionID, Code: "NoSuchVersion", Message: "The specified version does not exist."})
+			continue
+		}
 		if err := s.store.Delete(obj.Key); err != nil {
 			ae := mapErr(err)
-			res.Errors = append(res.Errors, deleteErrEntry{Key: obj.Key, Code: ae.Code, Message: ae.Message})
+			res.Errors = append(res.Errors, deleteErrEntry{Key: obj.Key, VersionID: obj.VersionID, Code: ae.Code, Message: ae.Message})
 		} else if !req.Quiet {
-			res.Deleted = append(res.Deleted, deletedEntry{Key: obj.Key})
+			res.Deleted = append(res.Deleted, deletedEntry{Key: obj.Key, VersionID: obj.VersionID})
 		}
 	}
 	s.writeXML(w, http.StatusOK, res)
@@ -739,11 +988,34 @@ func (s *Server) batchDelete(w http.ResponseWriter, r *http.Request, auth *authI
 // ---- multipart ----
 
 func (s *Server) initiateMultipart(w http.ResponseWriter, r *http.Request, key string) {
+	if apiErr := unsupportedWriteHeaders(r.Header); apiErr != nil {
+		s.writeError(w, r, apiErr)
+		return
+	}
 	contentType := r.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	id, err := s.store.CreateMultipart(key, contentType)
+	algorithm := strings.ToLower(r.Header.Get("x-amz-checksum-algorithm"))
+	switch algorithm {
+	case "", "crc32", "crc32c", "crc64nvme", "sha1", "sha256":
+	default:
+		s.writeError(w, r, &apiError{Code: "InvalidRequest", Status: http.StatusBadRequest, Message: "unsupported multipart checksum algorithm"})
+		return
+	}
+	checksumType := strings.ToUpper(r.Header.Get("x-amz-checksum-type"))
+	if algorithm != "" && checksumType == "" {
+		if algorithm == "crc64nvme" {
+			checksumType = "FULL_OBJECT"
+		} else {
+			checksumType = "COMPOSITE"
+		}
+	}
+	if checksumType != "" && checksumType != "FULL_OBJECT" && checksumType != "COMPOSITE" {
+		s.writeError(w, r, &apiError{Code: "InvalidRequest", Status: http.StatusBadRequest, Message: "invalid multipart checksum type"})
+		return
+	}
+	id, err := s.store.CreateMultipartWithOptions(key, contentType, algorithm, checksumType, objectHeaders(r.Header))
 	if err != nil {
 		s.writeError(w, r, mapErr(err))
 		return
@@ -754,10 +1026,15 @@ func (s *Server) initiateMultipart(w http.ResponseWriter, r *http.Request, key s
 }
 
 type copyPartResult struct {
-	XMLName      xml.Name `xml:"CopyPartResult"`
-	Xmlns        string   `xml:"xmlns,attr"`
-	ETag         string   `xml:"ETag"`
-	LastModified string   `xml:"LastModified"`
+	XMLName           xml.Name `xml:"CopyPartResult"`
+	Xmlns             string   `xml:"xmlns,attr"`
+	ETag              string   `xml:"ETag"`
+	LastModified      string   `xml:"LastModified"`
+	ChecksumCRC32     string   `xml:"ChecksumCRC32,omitempty"`
+	ChecksumCRC32C    string   `xml:"ChecksumCRC32C,omitempty"`
+	ChecksumCRC64NVME string   `xml:"ChecksumCRC64NVME,omitempty"`
+	ChecksumSHA1      string   `xml:"ChecksumSHA1,omitempty"`
+	ChecksumSHA256    string   `xml:"ChecksumSHA256,omitempty"`
 }
 
 func (s *Server) putPart(w http.ResponseWriter, r *http.Request, auth *authInfo, q url.Values, key string) {
@@ -767,9 +1044,13 @@ func (s *Server) putPart(w http.ResponseWriter, r *http.Request, auth *authInfo,
 		return
 	}
 	if src := r.Header.Get("x-amz-copy-source"); src != "" { // UploadPartCopy
-		srcBucket, srcKey, err := parseCopySource(src)
+		srcBucket, srcKey, versionID, err := parseCopySource(src)
 		if err != nil || srcBucket != s.cfg.Bucket {
 			s.writeError(w, r, &apiError{Code: "InvalidArgument", Status: http.StatusBadRequest, Message: "invalid x-amz-copy-source"})
+			return
+		}
+		if versionID != "" && versionID != "null" {
+			s.writeError(w, r, &apiError{Code: "NoSuchVersion", Status: http.StatusNotFound, Message: "The specified version does not exist."})
 			return
 		}
 		meta, f, err := s.store.Open(srcKey)
@@ -787,20 +1068,33 @@ func (s *Server) putPart(w http.ResponseWriter, r *http.Request, auth *authInfo,
 			}
 			reader = io.NewSectionReader(f.(io.ReaderAt), start, end-start+1)
 		}
-		etag, err := s.store.PutPart(q.Get("uploadId"), partNum, reader)
+		etag, sums, err := s.store.PutPartForKeyWithChecksums(q.Get("uploadId"), key, partNum, reader, nil, nil)
 		if err != nil {
 			s.writeError(w, r, mapErr(err))
 			return
 		}
-		s.writeXML(w, http.StatusOK, copyPartResult{Xmlns: s3NS, ETag: store.FormatETag(etag), LastModified: iso8601(time.Now())})
+		res := copyPartResult{Xmlns: s3NS, ETag: store.FormatETag(etag), LastModified: iso8601(time.Now())}
+		res.ChecksumCRC32 = sums["crc32"]
+		res.ChecksumCRC32C = sums["crc32c"]
+		res.ChecksumCRC64NVME = sums["crc64nvme"]
+		res.ChecksumSHA1 = sums["sha1"]
+		res.ChecksumSHA256 = sums["sha256"]
+		s.writeXML(w, http.StatusOK, res)
 		return
 	}
-	etag, err := s.store.PutPart(q.Get("uploadId"), partNum, requestBody(r, auth))
+	body := requestBody(r, auth)
+	expectedMD5, apiErr := decodeContentMD5(r.Header.Get("Content-MD5"))
+	if apiErr != nil {
+		s.writeError(w, r, apiErr)
+		return
+	}
+	etag, sums, err := s.store.PutPartForKeyWithChecksums(q.Get("uploadId"), key, partNum, body, expectedMD5, body.Checksums())
 	if err != nil {
 		s.writeError(w, r, mapErr(err))
 		return
 	}
 	w.Header().Set("ETag", store.FormatETag(etag))
+	writeChecksumHeaders(w.Header(), sums)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -821,47 +1115,116 @@ func fmtSscanfRange(rng string, start, end *int64) (int, error) {
 }
 
 func (s *Server) completeMultipart(w http.ResponseWriter, r *http.Request, auth *authInfo, q url.Values, key string) {
-	body, err := io.ReadAll(io.LimitReader(requestBody(r, auth), maxXMLBody))
+	body, err := io.ReadAll(io.LimitReader(requestBodyMode(r, auth, false), maxXMLBody))
 	if err != nil {
 		s.writeError(w, r, mapErr(err))
 		return
 	}
+	if apiErr := validateContentMD5(body, r.Header.Get("Content-MD5"), false); apiErr != nil {
+		s.writeError(w, r, apiErr)
+		return
+	}
 	var req completeMultipartUpload
-	if err := xml.Unmarshal(body, &req); err != nil {
+	if err := xml.Unmarshal(body, &req); err != nil || req.XMLName.Local != "CompleteMultipartUpload" {
 		s.writeError(w, r, &apiError{Code: "MalformedXML", Status: http.StatusBadRequest, Message: "The XML you provided was not well-formed"})
 		return
 	}
 	parts := make([]store.CompletePart, len(req.Parts))
 	for i, p := range req.Parts {
-		parts[i] = store.CompletePart{Number: p.PartNumber, ETag: p.ETag}
+		parts[i] = store.CompletePart{
+			Number: p.PartNumber, ETag: p.ETag,
+			Checksums: map[string]string{
+				"crc32": p.ChecksumCRC32, "crc32c": p.ChecksumCRC32C,
+				"crc64nvme": p.ChecksumCRC64NVME, "sha1": p.ChecksumSHA1,
+				"sha256": p.ChecksumSHA256,
+			},
+		}
 	}
-	meta, err := s.store.CompleteMultipart(q.Get("uploadId"), parts)
+	meta, err := s.store.CompleteMultipartForKey(q.Get("uploadId"), key, parts, checksumHeaderValues(r.Header))
 	if err != nil {
 		s.writeError(w, r, mapErr(err))
 		return
 	}
-	s.writeXML(w, http.StatusOK, completeMultipartUploadResult{
+	res := completeMultipartUploadResult{
 		Xmlns:    s3NS,
 		Location: "/" + s.cfg.Bucket + "/" + key,
 		Bucket:   s.cfg.Bucket, Key: key, ETag: store.FormatETag(meta.ETag),
-	})
+	}
+	setCompleteChecksumFields(&res, meta.Checksums)
+	res.ChecksumType = meta.ChecksumType
+	s.writeXML(w, http.StatusOK, res)
 }
 
-func (s *Server) listParts(w http.ResponseWriter, r *http.Request, q url.Values) {
-	key, parts, err := s.store.ListParts(q.Get("uploadId"))
+func validateContentMD5(body []byte, encoded string, required bool) *apiError {
+	if encoded == "" {
+		if required {
+			return &apiError{Code: "InvalidRequest", Status: http.StatusBadRequest, Message: "Content-MD5 is required for this request"}
+		}
+		return nil
+	}
+	want, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(want) != md5.Size {
+		return &apiError{Code: "InvalidDigest", Status: http.StatusBadRequest, Message: "The Content-MD5 you specified is not valid."}
+	}
+	got := md5.Sum(body)
+	if subtle.ConstantTimeCompare(want, got[:]) != 1 {
+		return &apiError{Code: "BadDigest", Status: http.StatusBadRequest, Message: "The Content-MD5 you specified did not match what we received."}
+	}
+	return nil
+}
+
+func decodeContentMD5(encoded string) ([]byte, *apiError) {
+	if encoded == "" {
+		return nil, nil
+	}
+	want, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(want) != md5.Size {
+		return nil, &apiError{Code: "InvalidDigest", Status: http.StatusBadRequest, Message: "The Content-MD5 you specified is not valid."}
+	}
+	return want, nil
+}
+
+func (s *Server) listParts(w http.ResponseWriter, r *http.Request, q url.Values, key string) {
+	storedKey, parts, err := s.store.ListPartsForKey(q.Get("uploadId"), key)
 	if err != nil {
 		s.writeError(w, r, mapErr(err))
 		return
 	}
-	res := listPartsResult{
-		Xmlns: s3NS, Bucket: s.cfg.Bucket, Key: key,
-		UploadID: q.Get("uploadId"), MaxParts: 1000,
+	marker, apiErr := parseBoundedInt(q.Get("part-number-marker"), 0, 10000, 0, "part-number-marker")
+	if apiErr != nil {
+		s.writeError(w, r, apiErr)
+		return
 	}
-	for _, p := range parts {
-		res.Parts = append(res.Parts, partEntry{
+	maxParts, apiErr := parseBoundedInt(q.Get("max-parts"), 0, 1000, 1000, "max-parts")
+	if apiErr != nil {
+		s.writeError(w, r, apiErr)
+		return
+	}
+	filtered := parts[:0]
+	for _, part := range parts {
+		if part.Number > marker {
+			filtered = append(filtered, part)
+		}
+	}
+	truncated := len(filtered) > maxParts
+	if truncated {
+		filtered = filtered[:maxParts]
+	}
+	res := listPartsResult{
+		Xmlns: s3NS, Bucket: s.cfg.Bucket, Key: storedKey,
+		UploadID: q.Get("uploadId"), PartNumberMarker: marker,
+		MaxParts: maxParts, Truncated: truncated,
+	}
+	for _, p := range filtered {
+		entry := partEntry{
 			PartNumber: p.Number, LastModified: iso8601(p.ModTime),
 			ETag: store.FormatETag(p.ETag), Size: p.Size,
-		})
+		}
+		setPartChecksumFields(&entry, p.Checksums)
+		res.Parts = append(res.Parts, entry)
+	}
+	if truncated && len(filtered) > 0 {
+		res.NextPartNumberMarker = filtered[len(filtered)-1].Number
 	}
 	s.writeXML(w, http.StatusOK, res)
 }
@@ -872,9 +1235,182 @@ func (s *Server) listUploads(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, mapErr(err))
 		return
 	}
-	res := listMultipartUploadsResult{Xmlns: s3NS, Bucket: s.cfg.Bucket}
+	q := r.URL.Query()
+	maxUploads, apiErr := parseBoundedInt(q.Get("max-uploads"), 1, 1000, 1000, "max-uploads")
+	if apiErr != nil {
+		s.writeError(w, r, apiErr)
+		return
+	}
+	prefix, delimiter := q.Get("prefix"), q.Get("delimiter")
+	keyMarker, uploadMarker := q.Get("key-marker"), q.Get("upload-id-marker")
+	if uploadMarker != "" && keyMarker == "" {
+		s.writeError(w, r, &apiError{Code: "InvalidArgument", Status: http.StatusBadRequest, Message: "upload-id-marker requires key-marker"})
+		return
+	}
+	urlEnc := q.Get("encoding-type") == "url"
+	enc := func(v string) string {
+		if urlEnc {
+			return uriEncode(v, false)
+		}
+		return v
+	}
+	res := listMultipartUploadsResult{
+		Xmlns: s3NS, Bucket: s.cfg.Bucket, Prefix: enc(prefix), Delimiter: enc(delimiter),
+		KeyMarker: enc(keyMarker), UploadIDMarker: uploadMarker, MaxUploads: maxUploads,
+	}
+	if urlEnc {
+		res.EncodingType = "url"
+	}
+	seenPrefix := map[string]bool{}
+	count := 0
+	var lastKey, lastID string
+	pastMarker := keyMarker == ""
 	for _, u := range uploads {
-		res.Uploads = append(res.Uploads, uploadEntry{Key: u.Key, UploadID: u.ID, Initiated: iso8601(u.Initiated)})
+		if !pastMarker {
+			switch {
+			case u.Key < keyMarker:
+				continue
+			case u.Key > keyMarker:
+				pastMarker = true
+			case uploadMarker == "":
+				continue
+			case u.ID == uploadMarker:
+				pastMarker = true
+				continue
+			default:
+				// Uploads for a key are ordered by initiation time, not by
+				// their opaque upload IDs. Continue until the exact marker
+				// returned by the previous page is seen.
+				continue
+			}
+		}
+		if !strings.HasPrefix(u.Key, prefix) {
+			continue
+		}
+		if delimiter != "" {
+			rest := strings.TrimPrefix(u.Key, prefix)
+			if idx := strings.Index(rest, delimiter); idx >= 0 {
+				cp := u.Key[:len(prefix)+idx+len(delimiter)]
+				if seenPrefix[cp] {
+					lastKey, lastID = u.Key, u.ID
+					continue
+				}
+				if count >= maxUploads {
+					res.IsTruncated = true
+					break
+				}
+				seenPrefix[cp] = true
+				res.CommonPrefixes = append(res.CommonPrefixes, commonPrefix{Prefix: enc(cp)})
+				count++
+				lastKey, lastID = u.Key, u.ID
+				continue
+			}
+		}
+		if count >= maxUploads {
+			res.IsTruncated = true
+			break
+		}
+		who := owner{ID: "picos3", DisplayName: "picos3"}
+		res.Uploads = append(res.Uploads, uploadEntry{
+			Key: enc(u.Key), UploadID: u.ID, Initiated: iso8601(u.Initiated),
+			Initiator: who, Owner: who, StorageClass: "STANDARD",
+		})
+		count++
+		lastKey, lastID = u.Key, u.ID
+	}
+	if res.IsTruncated {
+		res.NextKeyMarker = enc(lastKey)
+		res.NextUploadIDMarker = lastID
 	}
 	s.writeXML(w, http.StatusOK, res)
+}
+
+func parseBoundedInt(value string, min, max, def int, name string) (int, *apiError) {
+	if value == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < min || n > max {
+		return 0, &apiError{Code: "InvalidArgument", Status: http.StatusBadRequest, Message: name + " is out of range"}
+	}
+	return n, nil
+}
+
+func checksumHeaderValues(h http.Header) map[string]string {
+	out := map[string]string{}
+	for algo := range checksumAlgos {
+		if value := h.Get("x-amz-checksum-" + algo); value != "" {
+			out[algo] = value
+		}
+	}
+	return out
+}
+
+func writeChecksumHeaders(h http.Header, sums map[string]string) {
+	for algo, value := range sums {
+		if value != "" {
+			h.Set("x-amz-checksum-"+algo, value)
+		}
+	}
+}
+
+func setCompleteChecksumFields(res *completeMultipartUploadResult, sums map[string]string) {
+	res.ChecksumCRC32 = sums["crc32"]
+	res.ChecksumCRC32C = sums["crc32c"]
+	res.ChecksumCRC64NVME = sums["crc64nvme"]
+	res.ChecksumSHA1 = sums["sha1"]
+	res.ChecksumSHA256 = sums["sha256"]
+}
+
+func setCopyChecksumFields(res *copyObjectResult, sums map[string]string) {
+	res.ChecksumCRC32 = sums["crc32"]
+	res.ChecksumCRC32C = sums["crc32c"]
+	res.ChecksumCRC64NVME = sums["crc64nvme"]
+	res.ChecksumSHA1 = sums["sha1"]
+	res.ChecksumSHA256 = sums["sha256"]
+}
+
+func setPartChecksumFields(entry *partEntry, sums map[string]string) {
+	entry.ChecksumCRC32 = sums["crc32"]
+	entry.ChecksumCRC32C = sums["crc32c"]
+	entry.ChecksumCRC64NVME = sums["crc64nvme"]
+	entry.ChecksumSHA1 = sums["sha1"]
+	entry.ChecksumSHA256 = sums["sha256"]
+}
+
+func objectHeaders(h http.Header) map[string]string {
+	out := map[string]string{}
+	for _, name := range []string{
+		"Cache-Control", "Content-Disposition", "Content-Language", "Expires",
+	} {
+		if value := h.Get(name); value != "" {
+			out[name] = value
+		}
+	}
+	if value := h.Get("Content-Encoding"); value != "" {
+		var encodings []string
+		for _, encoding := range strings.Split(value, ",") {
+			encoding = strings.TrimSpace(encoding)
+			if encoding != "" && !strings.EqualFold(encoding, "aws-chunked") {
+				encodings = append(encodings, encoding)
+			}
+		}
+		if len(encodings) > 0 {
+			out["Content-Encoding"] = strings.Join(encodings, ", ")
+		}
+	}
+	for name, values := range h {
+		if strings.HasPrefix(strings.ToLower(name), "x-amz-meta-") && len(values) > 0 {
+			out[http.CanonicalHeaderKey(name)] = strings.Join(values, ",")
+		}
+	}
+	return out
+}
+
+func cloneHeaderMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
 }

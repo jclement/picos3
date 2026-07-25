@@ -12,15 +12,16 @@ import (
 // Stats is a point-in-time snapshot of store state. Everything here comes
 // from in-memory counters — no I/O.
 type Stats struct {
-	LiveBytes     int64
-	LiveObjects   int64
-	TrashBytes    int64
-	TrashVersions int64
-	MaxSize       int64
-	AppendOnly    bool
-	Retain        time.Duration
-	LastScrub     *ScrubResult
-	LastScrubTime time.Time
+	LiveBytes      int64
+	LiveObjects    int64
+	TrashBytes     int64
+	MultipartBytes int64
+	TrashVersions  int64
+	MaxSize        int64
+	AppendOnly     bool
+	Retain         time.Duration
+	LastScrub      *ScrubResult
+	LastScrubTime  time.Time
 }
 
 // Stats returns the current snapshot.
@@ -28,15 +29,16 @@ func (s *Store) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return Stats{
-		LiveBytes:     s.size,
-		LiveObjects:   s.objectCount,
-		TrashBytes:    s.trashSize,
-		TrashVersions: s.trashCount,
-		MaxSize:       s.maxSize,
-		AppendOnly:    s.appendOnly,
-		Retain:        s.retain,
-		LastScrub:     s.lastScrub,
-		LastScrubTime: s.lastScrubTime,
+		LiveBytes:      s.size,
+		LiveObjects:    s.objectCount,
+		TrashBytes:     s.trashSize,
+		MultipartBytes: s.multipartSize,
+		TrashVersions:  s.trashCount,
+		MaxSize:        s.maxSize,
+		AppendOnly:     s.appendOnly,
+		Retain:         s.retain,
+		LastScrub:      s.lastScrub,
+		LastScrubTime:  s.lastScrubTime,
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"hash/crc64"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -22,6 +23,7 @@ import (
 // x-amz-checksum-* verification (header or trailer form).
 
 var errChunkSignature = errors.New("chunk signature mismatch")
+var errMalformedChunked = errors.New("malformed aws-chunked body")
 
 const (
 	maxChunkSize   = 64 << 20 // sanity bound on a single aws-chunked chunk
@@ -49,18 +51,22 @@ type chunkedReader struct {
 	scope   string
 	prevSig string
 	// Trailer headers seen after the final chunk (lower-cased name -> value).
-	trailers map[string]string
+	trailers      map[string]string
+	trailerNames  []string
+	signedTrailer bool
 }
 
-func newChunkedReader(r io.Reader, auth *authInfo, verify bool) *chunkedReader {
+func newChunkedReader(r io.Reader, auth *authInfo, verify bool, trailerNames []string) *chunkedReader {
 	return &chunkedReader{
-		br:       bufio.NewReaderSize(r, 64<<10),
-		verify:   verify,
-		key:      auth.signingKey,
-		amzDate:  auth.amzDate,
-		scope:    auth.scope,
-		prevSig:  auth.seedSig,
-		trailers: map[string]string{},
+		br:            bufio.NewReaderSize(r, 64<<10),
+		verify:        verify,
+		key:           auth.signingKey,
+		amzDate:       auth.amzDate,
+		scope:         auth.scope,
+		prevSig:       auth.seedSig,
+		trailers:      map[string]string{},
+		trailerNames:  trailerNames,
+		signedTrailer: auth.payloadHash == streamingSignedTrailer,
 	}
 }
 
@@ -84,7 +90,7 @@ func (c *chunkedReader) readLine() (string, error) {
 		return "", err
 	}
 	if len(line) > maxHeaderLine {
-		return "", errors.New("aws-chunked header line too long")
+		return "", fmt.Errorf("%w: header line too long", errMalformedChunked)
 	}
 	return strings.TrimRight(line, "\r\n"), nil
 }
@@ -92,18 +98,18 @@ func (c *chunkedReader) readLine() (string, error) {
 func (c *chunkedReader) nextChunk() error {
 	header, err := c.readLine()
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", errMalformedChunked, err)
 	}
 	sizeStr, ext, _ := strings.Cut(header, ";")
 	size, err := strconv.ParseInt(strings.TrimSpace(sizeStr), 16, 64)
 	if err != nil || size < 0 || size > maxChunkSize {
-		return fmt.Errorf("invalid aws-chunked size %q", sizeStr)
+		return fmt.Errorf("%w: invalid size %q", errMalformedChunked, sizeStr)
 	}
 	c.buf = make([]byte, size)
 	c.off = 0
 	if size > 0 {
 		if _, err := io.ReadFull(c.br, c.buf); err != nil {
-			return err
+			return fmt.Errorf("%w: truncated chunk: %v", errMalformedChunked, err)
 		}
 	}
 	if c.verify {
@@ -127,8 +133,12 @@ func (c *chunkedReader) nextChunk() error {
 	}
 	if size > 0 {
 		// consume trailing \r\n
-		if _, err := io.ReadFull(c.br, make([]byte, 2)); err != nil {
-			return err
+		var crlf [2]byte
+		if _, err := io.ReadFull(c.br, crlf[:]); err != nil {
+			return fmt.Errorf("%w: truncated chunk terminator: %v", errMalformedChunked, err)
+		}
+		if crlf != [2]byte{'\r', '\n'} {
+			return fmt.Errorf("%w: invalid chunk terminator", errMalformedChunked)
 		}
 		return nil
 	}
@@ -139,10 +149,63 @@ func (c *chunkedReader) nextChunk() error {
 			break
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: invalid trailer: %v", errMalformedChunked, err)
 		}
 		if name, val, ok := strings.Cut(line, ":"); ok {
-			c.trailers[strings.ToLower(strings.TrimSpace(name))] = strings.TrimSpace(val)
+			name = strings.ToLower(strings.TrimSpace(name))
+			if _, exists := c.trailers[name]; exists {
+				return fmt.Errorf("%w: duplicate trailer", errMalformedChunked)
+			}
+			c.trailers[name] = strings.TrimSpace(val)
+		}
+	}
+	allowed := map[string]bool{trailerSigLine: c.signedTrailer}
+	for _, name := range c.trailerNames {
+		name = strings.ToLower(strings.TrimSpace(name))
+		allowed[name] = true
+		if _, ok := c.trailers[name]; !ok {
+			if algo, isChecksum := strings.CutPrefix(name, "x-amz-checksum-"); isChecksum {
+				return badChecksumError{algo: algo}
+			}
+			return fmt.Errorf("%w: announced trailer is missing", errMalformedChunked)
+		}
+	}
+	for name := range c.trailers {
+		if !allowed[name] {
+			return fmt.Errorf("%w: unannounced trailer", errMalformedChunked)
+		}
+	}
+	if c.signedTrailer {
+		got := strings.ToLower(c.trailers[trailerSigLine])
+		if got == "" {
+			return errChunkSignature
+		}
+		var names []string
+		for _, name := range c.trailerNames {
+			name = strings.ToLower(strings.TrimSpace(name))
+			if name != "" && name != trailerSigLine {
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
+		var canonical strings.Builder
+		for _, name := range names {
+			value := c.trailers[name]
+			canonical.WriteString(name)
+			canonical.WriteByte(':')
+			canonical.WriteString(collapseSpaces(strings.TrimSpace(value)))
+			canonical.WriteByte('\n')
+		}
+		stringToSign := strings.Join([]string{
+			"AWS4-HMAC-SHA256-TRAILER",
+			c.amzDate,
+			c.scope,
+			c.prevSig,
+			hexSHA256([]byte(canonical.String())),
+		}, "\n")
+		want := strings.ToLower(string(hexEncode(hmacSHA256(c.key, []byte(stringToSign)))))
+		if !constantTimeEq(want, got) {
+			return errChunkSignature
 		}
 	}
 	c.done = true
@@ -200,18 +263,23 @@ func (h crc64Hash) Sum(b []byte) []byte {
 // them when the stream ends. Trailer-supplied checksums are resolved through
 // the chunked reader after EOF.
 type verifyingReader struct {
-	r       io.Reader
-	sha     hash.Hash // non-nil when x-amz-content-sha256 is a literal hash
-	wantSHA string
-	sums    map[string]hash.Hash // algo -> running hash
-	want    map[string]string    // algo -> expected base64 (from headers)
-	chunked *chunkedReader       // for trailer checksums, may be nil
-	checked bool
+	r             io.Reader
+	sha           hash.Hash // non-nil when x-amz-content-sha256 is a literal hash
+	wantSHA       string
+	sums          map[string]hash.Hash // algo -> running hash
+	want          map[string]string    // algo -> expected base64 (from headers)
+	chunked       *chunkedReader       // for trailer checksums, may be nil
+	checked       bool
+	required      map[string]bool
+	readBytes     int64
+	expectedBytes int64
+	lengthInvalid bool
 }
 
 func (v *verifyingReader) Read(p []byte) (int, error) {
 	n, err := v.r.Read(p)
 	if n > 0 {
+		v.readBytes += int64(n)
 		if v.sha != nil {
 			v.sha.Write(p[:n])
 		}
@@ -237,6 +305,9 @@ func (e badChecksumError) Error() string {
 var errSHA256Mismatch = errors.New("x-amz-content-sha256 does not match the request payload")
 
 func (v *verifyingReader) verify() error {
+	if v.lengthInvalid || (v.expectedBytes >= 0 && v.readBytes != v.expectedBytes) {
+		return fmt.Errorf("%w: decoded content length does not match", errMalformedChunked)
+	}
 	if v.sha != nil {
 		if !constantTimeEq(strings.ToLower(v.wantSHA), string(hexEncode(v.sha.Sum(nil)))) {
 			return errSHA256Mismatch
@@ -246,9 +317,15 @@ func (v *verifyingReader) verify() error {
 		want := v.want[algo]
 		if want == "" && v.chunked != nil {
 			want = v.chunked.trailers["x-amz-checksum-"+algo]
+			if want != "" {
+				v.want[algo] = want
+			}
 		}
 		if want == "" {
-			continue // algorithm declared but no value supplied — nothing to check
+			if v.required[algo] {
+				return badChecksumError{algo}
+			}
+			continue
 		}
 		wantRaw, err := base64.StdEncoding.DecodeString(want)
 		if err != nil || !bytes.Equal(wantRaw, h.Sum(nil)) {
@@ -260,41 +337,79 @@ func (v *verifyingReader) verify() error {
 
 // requestBody wraps r.Body according to the authenticated payload mode:
 // decoding aws-chunked framing and layering on digest verification.
-func requestBody(r *http.Request, auth *authInfo) io.Reader {
+type requestBodyReader struct {
+	*verifyingReader
+}
+
+func (b *requestBodyReader) Checksums() map[string]string {
+	return b.want
+}
+
+func requestBody(r *http.Request, auth *authInfo) *requestBodyReader {
+	return requestBodyMode(r, auth, true)
+}
+
+// requestBodyMode can disable S3 object-checksum headers for APIs such as
+// CompleteMultipartUpload, where those headers describe the completed object
+// rather than the XML request body. SigV4 payload verification still applies.
+func requestBodyMode(r *http.Request, auth *authInfo, verifyObjectChecksums bool) *requestBodyReader {
 	var body io.Reader = r.Body
 	var cr *chunkedReader
+	var trailerNames []string
+	for _, name := range strings.Split(r.Header.Get("x-amz-trailer"), ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			trailerNames = append(trailerNames, name)
+		}
+	}
 	if auth.isStreaming() {
 		verify := auth.payloadHash == streamingSigned || auth.payloadHash == streamingSignedTrailer
-		cr = newChunkedReader(r.Body, auth, verify)
+		cr = newChunkedReader(r.Body, auth, verify, trailerNames)
 		body = cr
 	}
 
-	vr := &verifyingReader{r: body, sums: map[string]hash.Hash{}, want: map[string]string{}, chunked: cr}
+	vr := &verifyingReader{
+		r: body, sums: map[string]hash.Hash{}, want: map[string]string{},
+		required: map[string]bool{}, chunked: cr, expectedBytes: -1,
+	}
+	if auth.isStreaming() {
+		n, err := strconv.ParseInt(r.Header.Get("x-amz-decoded-content-length"), 10, 64)
+		if err != nil || n < 0 {
+			vr.lengthInvalid = true
+		} else {
+			vr.expectedBytes = n
+		}
+	}
 	if len(auth.payloadHash) == 64 && !auth.isStreaming() && auth.payloadHash != unsignedPayload {
 		vr.sha = sha256.New()
 		vr.wantSHA = auth.payloadHash
 	}
-	for algo, mk := range checksumAlgos {
-		if v := r.Header.Get("x-amz-checksum-" + algo); v != "" {
-			vr.sums[algo] = mk()
-			vr.want[algo] = v
+	if verifyObjectChecksums {
+		for algo, mk := range checksumAlgos {
+			if v := r.Header.Get("x-amz-checksum-" + algo); v != "" {
+				vr.sums[algo] = mk()
+				vr.want[algo] = v
+				vr.required[algo] = true
+			}
 		}
-	}
-	// Trailer checksums are announced via x-amz-trailer (and/or
-	// x-amz-sdk-checksum-algorithm) before the body arrives.
-	for _, t := range strings.Split(r.Header.Get("x-amz-trailer"), ",") {
-		if algo, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(t)), "x-amz-checksum-"); ok {
+		// Trailer checksums are announced before the body arrives.
+		for _, t := range trailerNames {
+			if algo, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(t)), "x-amz-checksum-"); ok {
+				if mk, known := checksumAlgos[algo]; known && vr.sums[algo] == nil {
+					vr.sums[algo] = mk()
+					vr.want[algo] = ""
+					vr.required[algo] = true
+				}
+			}
+		}
+		if algo := strings.ToLower(r.Header.Get("x-amz-sdk-checksum-algorithm")); algo != "" {
 			if mk, known := checksumAlgos[algo]; known && vr.sums[algo] == nil {
 				vr.sums[algo] = mk()
+				vr.want[algo] = ""
+				vr.required[algo] = true
 			}
 		}
 	}
-	if algo := strings.ToLower(r.Header.Get("x-amz-sdk-checksum-algorithm")); algo != "" {
-		if mk, known := checksumAlgos[algo]; known && vr.sums[algo] == nil {
-			vr.sums[algo] = mk()
-		}
-	}
-	return vr
+	return &requestBodyReader{verifyingReader: vr}
 }
 
 // declaredLength returns the payload size the client claims it will send

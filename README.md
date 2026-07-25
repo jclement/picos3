@@ -1,12 +1,12 @@
 # picos3
 
-A tiny, single-binary, single-bucket S3-compatible object store. Zero
-dependencies (Go stdlib only), objects stored as plain browsable files on
-disk. Run one instance per store.
+A tiny, single-binary, single-bucket S3-compatible object store. No external
+runtime services; objects are stored as plain browsable files on disk. Run one
+instance per store.
 
 Built to be a drop-in endpoint for real S3 clients — tested against rclone
 (including multipart uploads, server-side copy, and batch delete), the AWS
-SDKs' signing modes, and [SnapSiphon](https://github.com/jclement).
+SDKs' signing modes, and [SnapSiphon](https://github.com/jclement/SnapSiphon).
 
 ## Quick start
 
@@ -18,8 +18,16 @@ Then point any S3 client at `http://localhost:9000` with path-style
 addressing, bucket `picos3`:
 
 ```sh
-rclone ls :s3,endpoint=http://localhost:9000,access_key_id=mykey,secret_access_key=mysecret,force_path_style=true:picos3
-aws --endpoint-url http://localhost:9000 s3 ls s3://picos3/
+rclone lsf :s3:picos3 \
+  --s3-provider Other \
+  --s3-endpoint http://localhost:9000 \
+  --s3-access-key-id mykey \
+  --s3-secret-access-key mysecret \
+  --s3-force-path-style
+
+AWS_ACCESS_KEY_ID=mykey AWS_SECRET_ACCESS_KEY=mysecret \
+  aws --endpoint-url http://localhost:9000 --region us-east-1 \
+  s3 ls s3://picos3/
 ```
 
 ## Install
@@ -52,7 +60,7 @@ Every flag has a matching `PICOS3_*` environment variable; flags win.
 | `--data` | `PICOS3_DATA` | `./data` | Storage directory |
 | `--bucket` | `PICOS3_BUCKET` | `picos3` | The one bucket this instance serves |
 | `--append-only` | `PICOS3_APPEND_ONLY` | off | Refuse overwrites and deletes of existing objects |
-| `--max-size` | `PICOS3_MAX_SIZE` | `0` (unlimited) | Total store cap (live + trash), e.g. `50GB`, `1TiB` |
+| `--max-size` | `PICOS3_MAX_SIZE` | `0` (unlimited) | Durable store cap (live + trash + multipart parts), e.g. `50GB`, `1TiB` |
 | `--retain` | `PICOS3_RETAIN` | `0` (off) | Soft-delete window, e.g. `30d`: deletes/overwrites keep the old version in `trash/` for this long |
 | `--scrub-interval` | `PICOS3_SCRUB_INTERVAL` | `0` (off) | Periodically re-read every object and verify its checksum, e.g. `24h` |
 | `--multipart-ttl` | `PICOS3_MULTIPART_TTL` | `7d` | Auto-abort multipart uploads idle this long (`0` = never) |
@@ -69,9 +77,11 @@ Every flag has a matching `PICOS3_*` environment variable; flags win.
 `--append-only` and `--max-size` make picos3 a nice ransomware-resistant backup
 target: a leaked key can add data but can never destroy what's already there.
 `--retain 30d` is the softer variant: normal S3 semantics, but every delete or
-overwrite parks the previous version in a browsable `trash/` tree for 30 days
-(restore = move the file back). Trash counts toward `--max-size` — the cap is
-real disk usage — and is purged automatically as versions expire.
+overwrite parks the previous version in a browsable `trash/` tree for 30 days.
+To restore one manually, move both its timestamp-matched `.data` and `.meta`
+files back to the corresponding `data/` and `meta/` paths while picos3 is
+stopped. Trash and durable multipart parts count toward `--max-size`; transient
+staging files during an active write still require temporary free disk space.
 
 With `--scrub-interval 24h` the store re-reads every object daily and verifies
 its MD5 (kept for multipart objects too), logging any corruption — cheap
@@ -79,22 +89,24 @@ bit-rot detection for long-lived archives.
 
 ## What's implemented
 
-- **Auth**: SigV4 header auth, presigned URLs, and all streaming payload
-  variants (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD` with per-chunk signature
-  verification, unsigned trailer). Any region is accepted; the service must
-  be `s3`. Payload `x-amz-content-sha256`, `Content-MD5`, and
+- **Auth**: SigV4 header auth, presigned URLs, and the signed/unsigned
+  `aws-chunked` streaming payload variants, including signed-trailer
+  verification. Any region is accepted; the service must be `s3`. Payload
+  `x-amz-content-sha256`, applicable `Content-MD5`, and
   `x-amz-checksum-{crc32,crc32c,crc64nvme,sha1,sha256}` (header or trailer)
   are all verified when supplied.
 - **Objects**: PUT / GET (Range, conditional requests, `response-*` overrides)
   / HEAD / DELETE, CopyObject, batch delete (`POST ?delete`), conditional PUT
-  (`If-None-Match: *`, `If-Match`). ETags are real MD5s (multipart:
-  `md5-of-md5s-N`), so client-side integrity checks work.
+  (`If-None-Match: *`, `If-Match`), standard HTTP metadata, and `x-amz-meta-*`.
+  ETags are real MD5s (multipart: `md5-of-md5s-N`), so client-side integrity
+  checks work.
 - **Multipart**: create / upload part / UploadPartCopy (with ranges) /
-  complete / abort / list parts / list uploads.
+  complete / abort / paginated list parts / paginated list uploads, including
+  full-object and composite additional-checksum flows.
 - **Listings**: ListObjectsV2 (continuation tokens, delimiters,
   `encoding-type=url`), ListObjects v1, ListObjectVersions (returns `null`
-  version IDs, and `DELETE ?versionId=null` works — so version-aware clients
-  behave correctly against this unversioned store).
+  version IDs, paginates with version markers, and `DELETE ?versionId=null`
+  works).
 - **Bucket**: HeadBucket, GetBucketLocation, GetBucketVersioning,
   ListBuckets, idempotent CreateBucket, plus correct "not configured"
   responses for lifecycle / CORS / tagging / policy / encryption /
@@ -150,9 +162,11 @@ large uploads need a multipart-capable client or bigger limits.
 One bucket per process (run more instances for more stores), no S3-API
 versioning (use `--retain` for time-boxed history instead; the version
 history in `trash/` is filesystem-level, not exposed through the API), no
-ACL/policy enforcement (one key, full access), no website hosting or
-notifications. Keys map to file paths, so `a` and `a/b` can't both exist,
-and keys ending in `/` (zero-byte "folder markers") are rejected.
+ACL/policy/tag enforcement (one key, full access), no website hosting or
+notifications. Mutating an unsupported feature returns `NotImplemented`; it
+is never accepted and silently discarded. Keys map to file paths, so `a` and
+`a/b` can't both exist, keys ending in `/` (zero-byte "folder markers") are
+rejected, and backslashes are rejected for identical safe behavior on Windows.
 
 ## Service examples
 
@@ -163,9 +177,9 @@ and keys ending in `/` (zero-byte "folder markers") are rejected.
 - [examples/launchd/](examples/launchd/) — LaunchDaemon plist for a Mac
   mini in a closet
 
-One platform note: on Windows, object keys containing characters NTFS
-forbids in file names (`:`, `"`, `<`, `>`, `|`, `?`, `*`) can't be stored,
-since keys map directly to file paths.
+One platform note: on Windows, object keys containing characters NTFS forbids
+in file names (`:`, `"`, `<`, `>`, `|`, `?`, `*`) cannot be stored, and the
+filesystem remains case-insensitive.
 
 ## Storage layout
 
@@ -177,8 +191,10 @@ tmp/    in-flight uploads and multipart parts
 acme/   cached Let's Encrypt certificates (with -acme-host)
 ```
 
-Everything commits via rename, so a crash never leaves a partial object
-visible.
+Object data and metadata are staged, synchronized, and committed under one
+visibility lock. A small journal in `tmp/` finishes any interrupted two-file
+commit before the server starts, so a crash cannot expose a partial object or
+mismatched ETag.
 
 ## Releasing
 

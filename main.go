@@ -9,7 +9,9 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -59,11 +61,17 @@ func parseSize(s string) (int64, error) {
 			if err != nil {
 				return 0, fmt.Errorf("invalid size %q", s)
 			}
+			if f < 0 || math.IsNaN(f) || math.IsInf(f, 0) || f*u.mult > math.MaxInt64 {
+				return 0, fmt.Errorf("invalid size %q", s)
+			}
 			return int64(f * u.mult), nil
 		}
 	}
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
+		return 0, fmt.Errorf("invalid size %q", s)
+	}
+	if n < 0 {
 		return 0, fmt.Errorf("invalid size %q", s)
 	}
 	return n, nil
@@ -81,9 +89,32 @@ func parseDuration(s string) (time.Duration, error) {
 		if err != nil {
 			return 0, fmt.Errorf("invalid duration %q", s)
 		}
+		if f < 0 || math.IsNaN(f) || math.IsInf(f, 0) || f*float64(24*time.Hour) > float64(math.MaxInt64) {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
 		return time.Duration(f * float64(24*time.Hour)), nil
 	}
-	return time.ParseDuration(s)
+	d, err := time.ParseDuration(s)
+	if err == nil && d < 0 {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	return d, err
+}
+
+func validBucketName(name string) bool {
+	if len(name) < 3 || len(name) > 63 || strings.Contains(name, "..") {
+		return false
+	}
+	if _, err := netip.ParseAddr(name); err == nil {
+		return false
+	}
+	for i, r := range name {
+		ok := r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '.'
+		if !ok || ((i == 0 || i == len(name)-1) && (r == '-' || r == '.')) {
+			return false
+		}
+	}
+	return true
 }
 
 // tsCertCache wraps tscert.GetCertificate (which asks the local tailscaled
@@ -177,10 +208,33 @@ func main() {
 		fmt.Fprintln(os.Stderr, "picos3: --ro-access-key must differ from --access-key")
 		os.Exit(2)
 	}
+	if !validBucketName(*bucket) {
+		fmt.Fprintln(os.Stderr, "picos3: --bucket must be a valid 3-63 character S3 bucket name")
+		os.Exit(2)
+	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		fmt.Fprintln(os.Stderr, "picos3: --tls-cert and --tls-key must be set together")
+		os.Exit(2)
+	}
+	tlsModes := 0
+	if *tlsCert != "" {
+		tlsModes++
+	}
+	if *acmeHost != "" {
+		tlsModes++
+	}
+	if *tsTLS {
+		tlsModes++
+	}
+	if tlsModes > 1 {
+		fmt.Fprintln(os.Stderr, "picos3: configure only one of certificate files, ACME, or Tailscale TLS")
+		os.Exit(2)
+	}
 
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
-		level = slog.LevelInfo
+		fmt.Fprintln(os.Stderr, "picos3: --log-level must be debug, info, warn, or error")
+		os.Exit(2)
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 

@@ -147,6 +147,35 @@ func buildChunkedBody(payload []byte, chunkSize int, key []byte, amzDate, scope,
 	return []byte(b.String())
 }
 
+func buildSignedTrailerBody(payload []byte, key []byte, amzDate, scope, seedSig, trailerName, trailerValue string) []byte {
+	var b strings.Builder
+	prev := seedSig
+	writeChunk := func(data []byte) {
+		stringToSign := strings.Join([]string{
+			"AWS4-HMAC-SHA256-PAYLOAD", amzDate, scope, prev,
+			emptySHA256, hexSHA256(data),
+		}, "\n")
+		sig := hex.EncodeToString(hmacSHA256(key, []byte(stringToSign)))
+		b.WriteString(itoaHex(len(data)) + ";chunk-signature=" + sig + "\r\n")
+		b.Write(data)
+		if len(data) > 0 {
+			b.WriteString("\r\n")
+		}
+		prev = sig
+	}
+	writeChunk(payload)
+	writeChunk(nil)
+	canonicalTrailer := strings.ToLower(trailerName) + ":" + trailerValue + "\n"
+	trailerStringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256-TRAILER", amzDate, scope, prev,
+		hexSHA256([]byte(canonicalTrailer)),
+	}, "\n")
+	trailerSig := hex.EncodeToString(hmacSHA256(key, []byte(trailerStringToSign)))
+	b.WriteString(trailerName + ":" + trailerValue + "\r\n")
+	b.WriteString("x-amz-trailer-signature:" + trailerSig + "\r\n\r\n")
+	return []byte(b.String())
+}
+
 func itoa64(n int64) string { return strconv.FormatInt(n, 10) }
 
 func itoaHex(n int) string { return strconv.FormatInt(int64(n), 16) }

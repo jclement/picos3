@@ -3,8 +3,9 @@
   Run picos3 at boot on macOS (e.g. a Mac mini serving your tailnet).
 
     brew install jclement/tap/picos3
-    sudo cp com.jclement.picos3.plist /Library/LaunchDaemons/
     (edit the credentials below first)
+    sudo install -o root -g wheel -m 600 \
+      com.jclement.picos3.plist /Library/LaunchDaemons/com.jclement.picos3.plist
     sudo launchctl bootstrap system /Library/LaunchDaemons/com.jclement.picos3.plist
 
   Pairs nicely with the Tailscale app + PICOS3_TAILSCALE_TLS for HTTPS.
@@ -24,6 +25,8 @@
     <string>--scrub-interval</string>
     <string>24h</string>
   </array>
+  <!-- This file contains the full-access secret. Keep the installed copy
+       root-owned and mode 600 as shown above. -->
   <key>EnvironmentVariables</key>
   <dict>
     <key>PICOS3_ACCESS_KEY</key>
