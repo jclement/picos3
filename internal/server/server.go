@@ -83,6 +83,37 @@ func (sr *statusRecorder) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// ReadFrom keeps net/http's sendfile path reachable. http.ServeContent copies
+// the object's *os.File into the ResponseWriter, and net/http's writer
+// implements io.ReaderFrom to do that copy in the kernel. A wrapper that does
+// not forward ReadFrom silently downgrades every object download to a 32 KB
+// userspace loop, so this is a throughput fix, not tidiness.
+func (sr *statusRecorder) ReadFrom(r io.Reader) (int64, error) {
+	if !sr.wroteHeader {
+		sr.WriteHeader(http.StatusOK)
+	}
+	rf, ok := sr.ResponseWriter.(io.ReaderFrom)
+	if !ok {
+		n, err := io.Copy(sr.ResponseWriter, r)
+		sr.bytes += n
+		return n, err
+	}
+	n, err := rf.ReadFrom(r)
+	sr.bytes += n
+	return n, err
+}
+
+// Flush forwards to the underlying ResponseWriter, so wrapping does not hide
+// the Flusher a streaming response needs.
+func (sr *statusRecorder) Flush() {
+	if !sr.wroteHeader {
+		sr.WriteHeader(http.StatusOK)
+	}
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqID := newRequestID()
 	w.Header().Set("x-amz-request-id", reqID)
